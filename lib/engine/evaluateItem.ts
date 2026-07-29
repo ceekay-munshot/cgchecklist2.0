@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/db";
-import { getEvidence, evidenceStrategyFor, loadCompanyScale, isUnlistedRun } from "./evidence";
+import { getEvidence, evidenceStrategyFor, loadCompanyScale, loadNoPromoter, isUnlistedRun } from "./evidence";
 import { analyzeItem } from "./analyzeItem";
 import { assignFlag } from "./flag";
 import { isListedOnlyItem, LISTED_ONLY_NA_VERDICT } from "./applicability";
@@ -103,12 +103,14 @@ export async function evaluateItem(item: EngineItem, runId: string): Promise<Ite
 
     const evidence = await getEvidence(item, runId);
     const analysis = await analyzeItem(item, evidence);
-    // Company size (Tier-1) lets assignFlag scale ₹-amounts for materiality.
-    const scale = await loadCompanyScale(runId);
+    // Company size (Tier-1) lets assignFlag scale ₹-amounts for materiality;
+    // the ownership structure decides the no-promoter finding.
+    const [scale, noPromoter] = await Promise.all([loadCompanyScale(runId), loadNoPromoter(runId)]);
     const flagRes = await assignFlag(item, analysis, {
       scale,
       web: evidence.from === "web",
       notMeaningful: evidence.notMeaningful,
+      noPromoter,
     });
 
     const result: ItemEvaluation = {

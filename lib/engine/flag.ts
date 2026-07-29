@@ -30,7 +30,35 @@ export interface FlagContext {
    * a band that was never written for it.
    */
   notMeaningful?: string;
+  /**
+   * The company has NO identified promoter (professionally managed, widely
+   * held). Read from the Tier-1 shareholding, so it holds regardless of which
+   * source answered a given item. See NO_PROMOTER_RED_ITEM.
+   */
+  noPromoter?: boolean;
 }
+
+/**
+ * Where the absence of a promoter is reported as a CONCERN.
+ *
+ * This is a deliberate analytical position, chosen by the client: with no
+ * promoter there is no controlling shareholder whose own capital is at risk, so
+ * monitoring rests entirely on the board and professional management — the
+ * classic dispersed-ownership agency problem.
+ *
+ * It is raised on A13-01 (management quality), NOT on A3-01 (promoter holding
+ * TREND), because A3-01's red band reads "steady decline / sharp drops / <26%":
+ * firing it would tell the reader a promoter SOLD DOWN, which never happened.
+ * The concern is real; that particular sentence would be false.
+ */
+export const NO_PROMOTER_RED_ITEM = "A13-01";
+
+const NO_PROMOTER_RED_REASON =
+  "No promoter with skin in the game — the company has no identified promoter or " +
+  "controlling shareholder whose own capital is at risk, so monitoring of management " +
+  "rests entirely on the board. Widely-held ownership removes promoter-abuse risk but " +
+  "introduces the agency risk that professional managers face no owner holding them to " +
+  "account.";
 
 type JudgeFlag = "GREEN" | "RED" | "NEUTRAL";
 
@@ -160,6 +188,17 @@ export async function assignFlag(
     return applyGate(item, {
       flag: "NEUTRAL",
       reason: `${analysis.value} — not flagged: ${context.notMeaningful}.`,
+      provider: "deterministic",
+    });
+  }
+
+  // No promoter → flag it here, on management quality, with the reason that is
+  // actually true. Deterministic, so it does not depend on the researcher having
+  // happened to mention the ownership structure in this item's finding.
+  if (item.id === NO_PROMOTER_RED_ITEM && context.noPromoter) {
+    return applyGate(item, {
+      flag: "RED",
+      reason: `${NO_PROMOTER_RED_REASON} (${analysis.value})`,
       provider: "deterministic",
     });
   }

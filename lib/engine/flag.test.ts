@@ -345,3 +345,48 @@ describe("inapplicable bands — the number is real, the comparison is not", () 
     expect(r.reason).toMatch(/no identified promoter/i);
   });
 });
+
+describe("no promoter is reported as a concern — on the item where it is TRUE", () => {
+  const a13 = item({
+    id: "A13-01",
+    outputFormat: "Text",
+    greenFlag: "Capable professional / strong promoter",
+    redFlag: "Weak promoter-dependence, no bench",
+  });
+
+  it("reds A13-01 with the skin-in-the-game reason, not a fake sell-down", async () => {
+    const r = await assignFlag(a13, { value: "Professionally managed, no promoter group", confidence: "medium" }, {
+      noPromoter: true,
+    });
+    expect(r.flag).toBe("RED");
+    expect(r.reason).toMatch(/skin in the game/i);
+    expect(r.reason).toMatch(/agency risk|holding them to account/i);
+    // Never claims a promoter reduced their stake — that is the false sentence
+    // A3-01's band would have produced.
+    expect(r.reason).not.toMatch(/decline|sold down|sharp drop/i);
+    expect(llm.reasoning.completeJSON).not.toHaveBeenCalled(); // deterministic
+  });
+
+  it("does NOT touch A3-01, whose red band would assert a sell-down that never happened", async () => {
+    const a3 = item({
+      id: "A3-01",
+      outputFormat: "% + trend",
+      greenFlag: "Stable/rising, >50%",
+      redFlag: "Steady decline / sharp drops / <26%",
+    });
+    const r = await assignFlag(
+      a3,
+      { value: "0% promoter holding", confidence: "high", evidenceQuote: "no promoter group; professionally managed" },
+      { noPromoter: true },
+    );
+    expect(r.flag).toBe("NEUTRAL");
+  });
+
+  it("leaves a promoter-held company's A13-01 to the normal judgement", async () => {
+    asMock(llm.reasoning.completeJSON).mockResolvedValue({ flag: "GREEN", reason: "Capable professional team." });
+    const r = await assignFlag(a13, { value: "Professional CEO with deep bench", confidence: "medium" }, {
+      noPromoter: false,
+    });
+    expect(r.flag).toBe("GREEN");
+  });
+});

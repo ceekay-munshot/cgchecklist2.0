@@ -1001,6 +1001,46 @@ export function resetCompanyScaleCache(): void {
   scaleCache.clear();
 }
 
+// Whether this company has NO identified promoter — read once per run from the
+// Tier-1 shareholding series and memoised. Kept as run-level context rather than
+// inferred from a finding's wording, so the judgement is the same no matter
+// which source answered a given item.
+const noPromoterCache = new Map<string, Promise<boolean>>();
+
+/** Reset the per-run no-promoter cache (tests). */
+export function resetNoPromoterCache(): void {
+  noPromoterCache.clear();
+}
+
+/**
+ * Does the Tier-1 shareholding show a company with no promoter at all?
+ *
+ * Authoritative and source-independent: the shareholding series says so
+ * directly, whereas a web-researched finding only sometimes mentions it. False
+ * when there is no Tier-1 data to read (never assert a governance fact we
+ * haven't seen).
+ */
+export function loadNoPromoter(runId: string): Promise<boolean> {
+  const cached = noPromoterCache.get(runId);
+  if (cached) return cached;
+  const p = (async () => {
+    try {
+      const page = await prisma.sourceDoc.findFirst({
+        where: { runId, type: "SCREENER_PAGE", fetchStatus: "OK" },
+        orderBy: { updatedAt: "desc" },
+      });
+      if (!page?.structuredData) return false;
+      const data = page.structuredData as unknown as ScreenerStructuredData;
+      const series = getShareholdingSeries(data, "promoters");
+      return series ? hasNoPromoter(series.values) : false;
+    } catch {
+      return false;
+    }
+  })();
+  noPromoterCache.set(runId, p);
+  return p;
+}
+
 /** The company's net worth / revenue / PAT from Tier-1 structuredData, or null. */
 export function loadCompanyScale(runId: string): Promise<CompanyScale | null> {
   const cached = scaleCache.get(runId);

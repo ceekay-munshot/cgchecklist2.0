@@ -18,7 +18,10 @@ vi.mock("./cache", async (importOriginal) => {
 });
 vi.mock("@/lib/engine/analyzeItem", () => ({ analyzeItem: vi.fn() }));
 vi.mock("@/lib/engine/flag", () => ({ assignFlag: vi.fn() }));
-vi.mock("@/lib/engine/evidence", () => ({ loadCompanyScale: vi.fn().mockResolvedValue(null) }));
+vi.mock("@/lib/engine/evidence", () => ({
+  loadCompanyScale: vi.fn().mockResolvedValue(null),
+  loadNoPromoter: vi.fn().mockResolvedValue(false),
+}));
 vi.mock("@/lib/engine/evaluateItem", () => ({ buildVerdict: vi.fn().mockReturnValue("verdict") }));
 vi.mock("@/lib/orchestrate", () => ({
   summarize: vi.fn().mockReturnValue({ complete: true, itemsDone: 2, itemsError: 0, itemsTotal: 2 }),

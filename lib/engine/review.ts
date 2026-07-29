@@ -136,6 +136,13 @@ export async function reviewRun(runId: string): Promise<QaSummary> {
     // that isn't currently RED, and any target that isn't a softening — so QA can
     // never introduce a new red or otherwise touch a favourable finding.
     if (!r || r.flag !== "RED") continue;
+    // A DETERMINISTIC red came from an explicit rule, not from a judge that might
+    // have misfired — it is the deliberate output of a stated analytical policy
+    // (e.g. flagging the absence of a promoter). QA exists to catch a model's
+    // false alarms; letting it overrule a rule would silently undo that policy,
+    // and it reads exactly like the "fires on a normal fact" case QA is told to
+    // soften. Leave rule-based verdicts to the rules.
+    if ((r.providerUsed ?? "").toLowerCase().includes("deterministic")) continue;
     const to = f.corrected_flag;
     if (!SOFTEN_TO.has(to)) continue;
     await prisma.itemResult

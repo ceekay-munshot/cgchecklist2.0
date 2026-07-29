@@ -7,6 +7,7 @@ vi.mock("./evidence", () => ({
   getEvidence: vi.fn(),
   evidenceStrategyFor: vi.fn().mockReturnValue({}),
   loadCompanyScale: vi.fn().mockResolvedValue(null),
+  loadNoPromoter: vi.fn().mockResolvedValue(false),
   isUnlistedRun: vi.fn(),
 }));
 vi.mock("./analyzeItem", () => ({ analyzeItem: vi.fn() }));

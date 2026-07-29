@@ -2,7 +2,7 @@ import { prisma } from "@/lib/db";
 import { analyzeItem } from "@/lib/engine/analyzeItem";
 import { buildVerdict } from "@/lib/engine/evaluateItem";
 import { assignFlag } from "@/lib/engine/flag";
-import { loadCompanyScale } from "@/lib/engine/evidence";
+import { loadCompanyScale, loadNoPromoter } from "@/lib/engine/evidence";
 import { fromPrismaItem, kindOf, serializeTable, type Evidence } from "@/lib/engine/types";
 import { summarize } from "@/lib/orchestrate";
 import { runAllLanes, type LaneSection } from "./lanes";
@@ -175,7 +175,9 @@ export async function munsBackfill(
     if (dropped) log(`MUNS identity gate: dropped ${dropped} answer(s) about a different company (kept ${run.company.name} only)`);
   }
 
-  const scale = await loadCompanyScale(runId);
+  // Same run-level context the main engine uses, so a backfilled item is
+  // classified identically to a natively-answered one.
+  const [scale, noPromoter] = await Promise.all([loadCompanyScale(runId), loadNoPromoter(runId)]);
   const outcome: BackfillOutcome = { targets: targets.length, fetched: 0, filled: 0, byFlag: {} };
 
   for (const it of targets) {
@@ -192,7 +194,7 @@ export async function munsBackfill(
         citation: { docName: "MUNS research" },
       };
       const analysis = await analyzeItem(engineItem, evidence);
-      const flagRes = await assignFlag(engineItem, analysis, { scale, web: true });
+      const flagRes = await assignFlag(engineItem, analysis, { scale, web: true, noPromoter });
 
       // Only WRITE when we produced a real verdict — never overwrite a blank with a blank.
       if (flagRes.flag === "NOT_AVAILABLE") continue;
