@@ -16,10 +16,15 @@ import {
   buildWebQuery,
   evidenceStrategyFor,
   getEvidence,
+  historyWindow,
+  latestPeriodOf,
+  periodYear,
+  tier1StalenessNote,
   webHitRelevant,
   researchQueriesFor,
   loadSubjectPeople,
   resetSubjectPeopleCache,
+  resetUnlistedCache,
 } from "./evidence";
 import { callJSON } from "./llm";
 import type { Company } from "@prisma/client";
@@ -196,6 +201,113 @@ describe("researchQueriesFor — analyst multi-angle search for Tier-3 items", (
     const qs = researchQueriesFor(item({ id: "A1-05", sectionCode: "A1" }), tcs, "director reputation", ["Pratip Chaudhuri"]);
     expect(qs.some((q) => q.includes('"Pratip Chaudhuri"'))).toBe(true);
     expect(qs.some((q) => q.includes('"Pratip Chaudhuri"') && /valuepickr/i.test(q))).toBe(true);
+  });
+
+  it("hunts each person across EVERY source class — press, regulators, courts, lenders", () => {
+    // A director's baggage sits in exactly one of these and is invisible in the
+    // rest, so one generic query is not a check.
+    const qs = researchQueriesFor(item({ id: "A1-05", sectionCode: "A1" }), tcs, "director reputation", [
+      "Pratip Chaudhuri",
+    ]);
+    const forPerson = qs.filter((q) => q.includes('"Pratip Chaudhuri"'));
+    expect(forPerson.some((q) => /jail|arrest|bail|chargesheet|FIR/i.test(q))).toBe(true);
+    expect(forPerson.some((q) => /SEBI|CBI|Enforcement Directorate|NCLT|disqualif/i.test(q))).toBe(true);
+    expect(forPerson.some((q) => /indiankanoon/i.test(q))).toBe(true);
+    expect(forPerson.some((q) => /wilful defaulter|suit filed|CIBIL/i.test(q))).toBe(true);
+  });
+
+  it("bounds the sweep so a large board cannot stall a run", () => {
+    const board = Array.from({ length: 20 }, (_, i) => `Director Number${i}`);
+    const qs = researchQueriesFor(item({ id: "A1-05", sectionCode: "A1" }), tcs, "director reputation", board);
+    expect(qs.length).toBeLessThanOrEqual(40 + 3); // budget + the company-level angles
+  });
+});
+
+describe("recency of the evidence itself", () => {
+  it("reaches back years for a person's history, ending today", () => {
+    const w = historyWindow(15, new Date("2026-07-29T00:00:00Z"));
+    expect(w.fromDate).toBe("2011-07-29");
+    expect(w.toDate).toBe("2026-07-29");
+  });
+
+  it("reads the period of the latest non-empty value in a series", () => {
+    expect(
+      latestPeriodOf({ periods: ["Mar 2025", "Jun 2025", "Sep 2025"], values: ["0.00", "0.00", null] }),
+    ).toBe("Jun 2025");
+    expect(latestPeriodOf(undefined)).toBeNull();
+  });
+
+  it("reads the year out of a Screener period label", () => {
+    expect(periodYear("Sep 2025")).toBe(2025);
+    expect(periodYear(null)).toBeNull();
+  });
+
+  it("flags a Tier-1 scrape that has gone stale, and stays quiet on a fresh one", () => {
+    const now = new Date("2026-07-29T00:00:00Z");
+    // A re-analysis does not re-harvest, so a months-old figure can be presented
+    // as current — say so instead.
+    const stale = tier1StalenessNote("2026-01-01T00:00:00.000Z", now);
+    expect(stale).toMatch(/re-harvest/i);
+    expect(stale).toContain("2026-01-01");
+    expect(tier1StalenessNote("2026-07-20T00:00:00.000Z", now)).toBeNull();
+    expect(tier1StalenessNote(null, now)).toBeNull();
+  });
+});
+
+describe("document recency — the newest filing answers the item", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetSubjectPeopleCache();
+    resetUnlistedCache();
+    vi.mocked(prisma.analysisRun.findUnique).mockResolvedValue({
+      company: { name: "HDFC Bank", ticker: "HDFCBANK" },
+    } as unknown as Awaited<ReturnType<typeof prisma.analysisRun.findUnique>>);
+  });
+
+  const ar = (year: number, body: string) =>
+    sd({
+      id: `ar${year}`,
+      type: "ANNUAL_REPORT",
+      name: `Financial Year ${year}`,
+      sourceUrl: `https://example.com/ar${year}.pdf`,
+      createdAt: new Date(`2026-01-0${year - 2023}`),
+      extractedText: `===== PAGE 5 =====\n${body}`,
+    });
+
+  it("answers from the LATEST annual report even when an older one matches more keywords", async () => {
+    // The stale report is deliberately keyword-richer: under plain relevance
+    // scoring it would win, and the item would silently report last year.
+    vi.mocked(prisma.sourceDoc.findMany).mockResolvedValue([
+      ar(2024, "Composition of the board: independent director independent director independent director board of directors"),
+      ar(2026, "Composition of the board: the board has 12 directors of whom 7 are independent director."),
+    ]);
+    const ev = await getEvidence(item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" }), "run1");
+    expect(ev.status).toBe("found");
+    expect(ev.passages?.every((p) => p.citation.docName === "Financial Year 2026")).toBe(true);
+    expect(ev.sourceYear).toBe(2026);
+  });
+
+  it("tells the extractor which year to answer from", async () => {
+    vi.mocked(prisma.sourceDoc.findMany).mockResolvedValue([
+      ar(2026, "Composition of the board: 12 directors, 7 independent director."),
+    ]);
+    const ev = await getEvidence(item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" }), "run2");
+    expect(ev.freshness).toContain("FY2026");
+  });
+
+  it("falls back to an older filing rather than returning nothing", async () => {
+    // Only the older report carries the disclosure — a blank row would be worse
+    // than a correctly-attributed older one.
+    vi.mocked(prisma.sourceDoc.findMany).mockResolvedValue([
+      ar(2026, "Nothing of relevance here."),
+      ar(2024, "Composition of the board: 10 directors, 6 independent director, non-executive."),
+    ]);
+    const ev = await getEvidence(item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" }), "run3");
+    expect(ev.status).toBe("found");
+    expect(ev.passages?.[0].citation.docName).toBe("Financial Year 2024");
+    // …and it must not claim to be the newest year.
+    expect(ev.sourceYear).toBe(2024);
+    expect(ev.freshness).toContain("FY2024");
   });
 });
 

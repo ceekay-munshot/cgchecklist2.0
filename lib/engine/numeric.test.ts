@@ -81,6 +81,17 @@ describe("CUSTOM_NUMERIC — classifiers for textual-band items", () => {
     expect(CUSTOM_NUMERIC["A8-03"](30).flag).toBe("GREEN");
     expect(CUSTOM_NUMERIC["A8-03"](70).flag).toBe("NEUTRAL");
     expect(CUSTOM_NUMERIC["A8-03"](200).flag).toBe("RED");
+    expect(CUSTOM_NUMERIC["A8-03"](200, "200 days").flag).toBe("RED");
+  });
+  it("A8-03 reads a % of receivables as a %, not as days", () => {
+    // The annual report's ageing schedule answers in PERCENT; the Screener
+    // fallback answers in DAYS. Mistaking one for the other inverts the flag —
+    // 30% of receivables over 6 months is a RED, but "30 days" is a GREEN.
+    expect(CUSTOM_NUMERIC["A8-03"](30, "30% of receivables outstanding beyond 6 months").flag).toBe("RED");
+    expect(CUSTOM_NUMERIC["A8-03"](4, "4% of trade receivables are over 6 months old").flag).toBe("GREEN");
+    expect(CUSTOM_NUMERIC["A8-03"](15, "15% outstanding for more than 6 months").flag).toBe("NEUTRAL");
+    // "60 days (12% of receivables)" is still a days figure — days wins.
+    expect(CUSTOM_NUMERIC["A8-03"](60, "60 days (12% of receivables)").flag).toBe("NEUTRAL");
   });
   it("A8-11 cash-vs-accounting EPS: close green, wide red", () => {
     expect(CUSTOM_NUMERIC["A8-11"](1.1).flag).toBe("GREEN");

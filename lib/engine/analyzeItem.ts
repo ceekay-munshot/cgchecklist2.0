@@ -1,8 +1,10 @@
 import { callJSON } from "./llm";
+import { latestPeriodOf } from "./evidence";
 import { QuotaExhaustedError } from "./quota";
 import { parseNumericValue } from "./thresholds";
 import {
   NOT_AVAILABLE,
+  isNotAvailable,
   type Analysis,
   type DataTable,
   type EngineItem,
@@ -12,6 +14,40 @@ import {
 } from "./types";
 
 const NA: Analysis = { value: NOT_AVAILABLE, confidence: "low" };
+
+/**
+ * The freshness instruction for this evidence, as a prompt block. Naming the
+ * year the passages come from is what stops a model quoting the prior-year
+ * comparative column that sits right next to the current one in every Indian
+ * annual-report table. Empty when the source carries no date.
+ */
+function freshnessBlock(evidence: Evidence): string {
+  return evidence.freshness ? `${evidence.freshness}\n` : "";
+}
+
+/**
+ * Run an item's PURPOSE-BUILT extractor, but never let its failure become a
+ * blank row.
+ *
+ * The dedicated extractors (per-director tables, audit-committee counts, board
+ * composition) ask for a strict structured shape. When a filing lays that table
+ * out unusually — or the model simply can't reconstruct a flattened PDF table —
+ * they return "not found", which used to end the item as NOT_AVAILABLE even
+ * though the passage in hand plainly discussed the topic. That is how a
+ * previously-answered parameter (overboarding, attendance) silently disappears
+ * from a report.
+ *
+ * So a structured miss now falls back to the general reader, which answers in
+ * prose from the same passages. Worst case we lose the table and keep the
+ * finding; we never lose both. A QuotaExhaustedError still propagates (→ DEFER).
+ */
+async function orQualitative(
+  primary: Promise<Analysis>,
+  fallback: () => Promise<Analysis>,
+): Promise<Analysis> {
+  const result = await primary;
+  return isNotAvailable(result.value) ? fallback() : result;
+}
 
 /**
  * Run a schema-validated extraction, degrading a GENUINE provider error (bad
@@ -99,36 +135,44 @@ export async function analyzeItem(item: EngineItem, evidence: Evidence): Promise
   if (evidence.from === "screener" && evidence.structured) {
     return analyzeScreener(evidence);
   }
+
+  // The general reader for this evidence — also the safety net under every
+  // item-specific extractor below, so a structured miss degrades to a prose
+  // answer instead of a blank row.
+  const general = () =>
+    evidence.mode === "note" ? analyzeNote(item, evidence) : analyzeQualitative(item, evidence);
+
   // Item-specific extractors run FIRST — even when their evidence is a large
   // "note" window — so the generic note/figure reader below doesn't hijack them.
   // Board composition is the one numeric-from-document extractor (A1-01).
   if (item.id === "A1-01") {
-    return analyzeNumericFromPassages(item, evidence);
+    return orQualitative(analyzeNumericFromPassages(item, evidence), general);
   }
-  // Audit-committee composition lives in a governance-report table; extract the
-  // quantified facts (independent/total members, meetings) so the deterministic
   // A1-06 Overboarding — build a per-director table from the governance report's
   // "directorships in other companies" disclosure (SEBI-mandated).
   if (item.id === "A1-06") {
-    return analyzeDirectors(item, evidence);
+    return orQualitative(analyzeDirectors(item, evidence), general);
   }
   // A1-04 True independence — per-independent-director check (tenure / ties / fees).
   if (item.id === "A1-04") {
-    return analyzeIndependence(item, evidence);
+    return orQualitative(analyzeIndependence(item, evidence), general);
+  }
+  // A1-07 Attendance — per-director board/committee attendance from the
+  // SEBI-mandated attendance table.
+  if (item.id === "A1-07") {
+    return orQualitative(analyzeAttendance(item, evidence), general);
   }
   // A1-08 Board skills/competence matrix — is it specific, and are there gaps?
   if (item.id === "A1-08") {
-    return analyzeSkillMatrix(item, evidence);
+    return orQualitative(analyzeSkillMatrix(item, evidence), general);
   }
-  // A2-01 categorical rule can decide compliance instead of returning NA.
+  // A2-01 Audit-committee composition lives in a governance-report table; extract
+  // the quantified facts (independent/total members, meetings) so the
+  // deterministic categorical rule can decide compliance instead of returning NA.
   if (item.id === "A2-01") {
-    return analyzeAuditCommittee(item, evidence);
+    return orQualitative(analyzeAuditCommittee(item, evidence), general);
   }
-  // Table-heavy financial-statement notes → Gemini reads the note's figures.
-  if (evidence.mode === "note") {
-    return analyzeNote(item, evidence);
-  }
-  return analyzeQualitative(item, evidence);
+  return general();
 }
 
 // ---- Tier-1 structured (deterministic, no LLM) ----
@@ -145,11 +189,17 @@ function analyzeScreener(evidence: Evidence): Analysis {
       .map((p, i) => `${p}:${evidence.series!.values[i] ?? "-"}`)
       .slice(-6)
       .join(", ");
+    // Stamp the PERIOD the headline number belongs to. "0% pledged" invites the
+    // question "as of when?" — a shareholding series is quarterly and a run that
+    // re-analyses without re-harvesting reads whatever quarter was last scraped.
+    // The period leads nothing: the number stays first so the deterministic band
+    // parser still reads it.
+    const asOf = latestPeriodOf(evidence.series);
     return {
-      value: `${latest} (${trend})`,
+      value: `${latest}${asOf ? ` as of ${asOf}` : ""} (${trend})`,
       // Carry the full series so a trend classifier (CUSTOM_SERIES) can judge it.
       series: { periods: evidence.series.periods, values: evidence.series.values },
-      evidenceQuote: `${label} — ${compact}`,
+      evidenceQuote: [`${label} — ${compact}`, evidence.note].filter(Boolean).join(" · "),
       citation: evidence.citation,
       confidence: "high",
       providerUsed: "deterministic",
@@ -199,12 +249,16 @@ async function analyzeNumericFromPassages(item: EngineItem, evidence: Evidence):
   const prompt =
     `Checklist item: ${item.item}\n` +
     (item.description ? `Definition: ${item.description}\n` : "") +
+    freshnessBlock(evidence) +
     `\nFIRST decide if these excerpts are ACTUALLY about board composition / director ` +
     `independence for this item (not merely sharing a word); if not, set "relevant" to false.\n` +
     `If relevant, determine the board composition: count INDEPENDENT directors and TOTAL ` +
-    `directors and compute percentIndependent = independent / total * 100 (use the most ` +
-    `complete/recent statement). If the excerpts do not state it, set "found" to false. ` +
-    `Put the exact supporting sentence (<=200 chars) in "evidenceQuote" and its page in "page".\n\n` +
+    `directors and compute percentIndependent = independent / total * 100. Use the CURRENT ` +
+    `year's composition — an annual report also recounts the PRIOR year's board and lists ` +
+    `directors who joined or left during the year; count the board AS AT THE MOST RECENT ` +
+    `date shown, and ignore an earlier year's figures. If the excerpts do not state it, set ` +
+    `"found" to false. Put the exact supporting sentence (<=200 chars) in "evidenceQuote" ` +
+    `and its page in "page".\n\n` +
     passagesBlock(passages);
 
   // Quota errors propagate (→ DEFER); a genuine provider failure degrades to NA.
@@ -271,6 +325,7 @@ async function analyzeAuditCommittee(item: EngineItem, evidence: Evidence): Prom
     `You are reading the Corporate Governance Report of an annual report.\n` +
     `Checklist item: ${item.item}\n` +
     (item.description ? `Definition: ${item.description}\n` : "") +
+    freshnessBlock(evidence) +
     `\nFIRST decide if these excerpts actually describe the AUDIT COMMITTEE (not the ` +
     `board overall or another committee); if not, set "relevant" to false.\n` +
     `If relevant, from the Audit Committee composition table determine: the number of ` +
@@ -356,6 +411,7 @@ async function analyzeDirectors(item: EngineItem, evidence: Evidence): Promise<A
 
   const prompt =
     `You are reading a company's Corporate Governance report from its annual report.\n` +
+    freshnessBlock(evidence) +
     `List EVERY director on the board and, for each, the NUMBER OF OTHER company directorships ` +
     `they hold — from the "Directorships in other companies" / "No. of other directorships" / ` +
     `"Directorship in other listed entities" disclosure (SEBI mandates this table). Prefer the ` +
@@ -408,6 +464,120 @@ async function analyzeDirectors(item: EngineItem, evidence: Evidence): Promise<A
   };
 }
 
+// ---- per-director attendance table (A1-07 Attendance records) ----
+
+interface AttendanceRow {
+  name: string;
+  held?: number | null;
+  attended?: number | null;
+  percent?: number | null;
+}
+interface AttendanceExtract {
+  found: boolean;
+  directors?: AttendanceRow[];
+  boardMeetingsHeld?: number | null;
+}
+
+const ATTENDANCE_SCHEMA = {
+  type: "object",
+  properties: {
+    found: { type: "boolean" },
+    boardMeetingsHeld: { type: ["integer", "null"] },
+    directors: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          held: { type: ["integer", "null"] },
+          attended: { type: ["integer", "null"] },
+          percent: { type: ["number", "null"] },
+        },
+        required: ["name"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["found"],
+  additionalProperties: false,
+} as const;
+
+/**
+ * A1-07 Attendance. Every listed company MUST publish a board-attendance table
+ * (SEBI LODR Schedule V) — so a NA here is nearly always a retrieval/extraction
+ * failure, not a disclosure gap. The band is "≥75% for ALL directors" green and
+ * "any <50%" red, so the flag turns on the WORST attender: `value` leads with
+ * the minimum, not the average, which would hide one absentee behind a diligent
+ * board.
+ */
+async function analyzeAttendance(item: EngineItem, evidence: Evidence): Promise<Analysis> {
+  const passages = evidence.passages ?? [];
+  if (!passages.length) return NA;
+
+  const prompt =
+    `You are reading the attendance disclosure from a company's Corporate Governance ` +
+    `report (SEBI LODR Schedule V mandates a table of board meetings held and each ` +
+    `director's attendance).\n` +
+    freshnessBlock(evidence) +
+    `List EVERY director with their board-meeting attendance for the year: "held" (meetings ` +
+    `held during their tenure), "attended" (meetings they attended), and "percent" if the ` +
+    `table states it directly. PDF tables are often flattened into messy text — align each ` +
+    `director with their own numbers carefully, and do not carry a number across rows. Also ` +
+    `give "boardMeetingsHeld", the total number of board meetings held during the year. Use ` +
+    `null for anything not stated. Set "found" false only if there is no attendance data here.\n\n` +
+    passagesBlock(passages);
+
+  const res = await extract<AttendanceExtract>("longContext", { prompt, temperature: 0 }, ATTENDANCE_SCHEMA);
+  if (!res) return NA;
+  const { data, provider } = res;
+  const rows = (data.directors ?? []).filter((d) => d.name && d.name.trim());
+  if (!data.found || rows.length === 0) return NA;
+
+  const pctOf = (d: AttendanceRow): number | null => {
+    if (d.percent != null) return d.percent;
+    if (d.attended != null && d.held != null && d.held > 0) return (d.attended / d.held) * 100;
+    return null;
+  };
+  const withPct = rows.map((d) => ({ ...d, pct: pctOf(d) }));
+  const known = withPct.filter((d) => d.pct != null) as Array<AttendanceRow & { pct: number }>;
+  if (!known.length) return NA;
+
+  // Worst attender first — the band is decided by the weakest director.
+  const sorted = [...known].sort((a, b) => a.pct - b.pct);
+  const min = sorted[0];
+  const below75 = sorted.filter((d) => d.pct < 75);
+  const below50 = sorted.filter((d) => d.pct < 50);
+  const meetings = data.boardMeetingsHeld;
+
+  const value = `${round1(min.pct)}% lowest attendance (${min.name})${below75.length ? ` — ${below75.length} of ${known.length} below 75%` : ` — all ${known.length} directors at or above 75%`}`;
+  const rationale =
+    (meetings != null ? `The board met ${meetings} time(s) during the year. ` : "") +
+    (below50.length
+      ? `${below50.length} director(s) attended under half the meetings (${below50.map((d) => `${d.name} ${round1(d.pct)}%`).join(", ")}) — a director who misses most meetings cannot be exercising oversight.`
+      : below75.length
+        ? `${below75.length} of ${known.length} directors fell below the 75% norm (lowest: ${min.name} at ${round1(min.pct)}%), though none dropped under half.`
+        : `Every director attended at least ${round1(min.pct)}% of meetings, comfortably above the 75% norm — attendance is not a concern.`);
+
+  const table: DataTable = {
+    columns: ["Director", "Attended / held", "Attendance", "Status"],
+    rows: sorted.map((d) => [
+      d.name.trim(),
+      d.attended != null && d.held != null ? `${d.attended} / ${d.held}` : "—",
+      `${round1(d.pct)}%`,
+      d.pct < 50 ? "Below 50%" : d.pct < 75 ? "Below 75%" : "OK",
+    ]),
+  };
+
+  return {
+    value,
+    rationale,
+    table,
+    citation: citationForPage(evidence, null),
+    confidence: "high",
+    providerUsed: provider,
+  };
+}
+
 // ---- per-director independence table (A1-04 True Independence) ----
 
 interface IndepRow {
@@ -451,6 +621,7 @@ async function analyzeIndependence(item: EngineItem, evidence: Evidence): Promis
   const prompt =
     `You are reading a company's Corporate Governance report + directors' profiles + the ` +
     `director-wise remuneration table from an annual report.\n` +
+    freshnessBlock(evidence) +
     `List every INDEPENDENT director. For each, give: "tenureYears" (years since first ` +
     `appointment, integer if derivable), and assess GENUINE independence. Set ` +
     `"trulyIndependent" to FALSE only on a CLEAR disqualifier — tenure over ~10 years, is/was ` +
@@ -541,6 +712,7 @@ async function analyzeSkillMatrix(item: EngineItem, evidence: Evidence): Promise
     `You are reading the board "skills / expertise / competencies" matrix from a company's ` +
     `Corporate Governance report (SEBI requires listing the competencies the board identified ` +
     `as required, and mapping them to directors).\n` +
+    freshnessBlock(evidence) +
     `Extract the list of competencies. For each, set "covered" true if at least one director is ` +
     `shown to possess it, false if it's an identified requirement that NO director covers (a ` +
     `gap). Also set "specific" — true if the matrix is company-tailored (real, differentiated ` +
@@ -714,6 +886,7 @@ async function analyzeQualitative(item: EngineItem, evidence: Evidence): Promise
     subject +
     `Checklist item: ${item.item}\n` +
     (item.description ? `Definition: ${item.description}\n` : "") +
+    freshnessBlock(evidence) +
     `\nRELEVANCE GATE — set "relevant" to false if EITHER: (a) these excerpts are about a ` +
     `CLEARLY DIFFERENT subject than this item (e.g. a revenue line for a contingent-` +
     `liability item), ${companyGate} Otherwise, sharing the general topic counts ` +
@@ -772,6 +945,7 @@ async function analyzeNote(item: EngineItem, evidence: Evidence): Promise<Analys
     (evidence.companyName ? `Company under review: ${evidence.companyName}\n` : "") +
     `Checklist item: ${item.item}\n` +
     (item.description ? `Definition: ${item.description}\n` : "") +
+    freshnessBlock(evidence) +
     `\nExtract ONLY the figure(s) for THIS SPECIFIC item (per its title above) — in Rs crore, ` +
     `with the year if shown — and IGNORE other figures in the note (e.g. for "Corporate ` +
     `guarantees given" report only guarantees, not tax disputes or capital commitments). ` +

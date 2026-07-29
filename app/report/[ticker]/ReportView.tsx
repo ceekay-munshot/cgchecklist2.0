@@ -416,16 +416,7 @@ const ItemRow = memo(function ItemRow({
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1.5">
         <Confidence v={it.confidence} />
-        {it.source.url && (
-          <a
-            href={it.source.url}
-            target="_blank"
-            rel="noreferrer"
-            className="text-xs font-medium text-indigo-500 transition hover:text-indigo-700"
-          >
-            source ↗{it.source.page != null ? ` p.${it.source.page}` : ""}
-          </a>
-        )}
+        <SourceRef source={it.source} />
         <button
           type="button"
           onClick={() => onRerun(it.id)}
@@ -440,6 +431,35 @@ const ItemRow = memo(function ItemRow({
     </li>
   );
 });
+
+/**
+ * The item's source — ALWAYS shown for an answered row. A link when the source
+ * is a page the reader can open; otherwise the document name + page, or how the
+ * finding was established. Previously this rendered only when a URL existed, so
+ * an answer read out of a harvested PDF looked like it had no source at all.
+ */
+function SourceRef({ source }: { source: ReportItem["source"] }) {
+  if (source.kind === "none") return null;
+  const title = source.label;
+  if (source.url) {
+    return (
+      <a
+        href={source.url}
+        target="_blank"
+        rel="noreferrer"
+        title={title}
+        className="max-w-[190px] truncate text-right text-xs font-medium text-indigo-500 transition hover:text-indigo-700"
+      >
+        source ↗{source.page != null ? ` p.${source.page}` : ""}
+      </a>
+    );
+  }
+  return (
+    <span title={title} className="max-w-[190px] truncate text-right text-[11px] text-slate-400">
+      {title}
+    </span>
+  );
+}
 
 // The audit trace behind a flag: what decided it, how sure, and from where.
 function WhyPanel({ it, flag }: { it: ReportItem; flag: FlagName }) {
@@ -466,10 +486,10 @@ function WhyPanel({ it, flag }: { it: ReportItem; flag: FlagName }) {
             rel="noreferrer"
             className="font-medium text-indigo-500 transition hover:text-indigo-700"
           >
-            source ↗{it.source.page != null ? ` p.${it.source.page}` : ""}
+            {it.source.label} ↗
           </a>
         ) : (
-          <span>Source: {it.source.page != null ? `p.${it.source.page}` : "—"}</span>
+          <span>Source: {it.source.label}</span>
         )}
       </div>
     </div>

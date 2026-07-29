@@ -194,15 +194,12 @@ function checklistSheet(wb: ExcelJS.Workbook, r: CompanyReport) {
       rowObj.getCell(4).value = it.value && it.value.toLowerCase() !== "not available" ? it.value : "—";
       rowObj.getCell(5).value = it.verdict ?? "—";
       rowObj.getCell(6).value = confLabel(it.confidence);
-      // Source = document name + page (hyperlinked when we have a URL).
-      const srcText = it.source.doc
-        ? `${it.source.doc}${it.source.page != null ? ` · p.${it.source.page}` : ""}`
-        : it.source.page != null
-          ? `p.${it.source.page}`
-          : "—";
+      // Source — always written (document + page, host, or how it was
+      // established), hyperlinked when the source is a page that can be opened.
+      const srcText = it.source.kind === "none" ? "—" : it.source.label;
       const src = rowObj.getCell(7);
       if (it.source.url) {
-        src.value = { text: srcText === "—" ? "open ↗" : srcText, hyperlink: it.source.url } as ExcelJS.CellHyperlinkValue;
+        src.value = { text: srcText, hyperlink: it.source.url } as ExcelJS.CellHyperlinkValue;
         src.font = { color: { argb: "FF2563EB" }, underline: true };
       } else {
         src.value = srcText;
@@ -265,10 +262,12 @@ function watchlistSheet(wb: ExcelJS.Workbook, r: CompanyReport) {
       ws.getCell(row, 2).value = it.id;
       ws.getCell(row, 3).value = it.item;
       ws.getCell(row, 4).value = it.verdict ?? it.value ?? "—";
+      const src = ws.getCell(row, 5);
       if (it.source.url) {
-        const src = ws.getCell(row, 5);
-        src.value = { text: "open ↗", hyperlink: it.source.url } as ExcelJS.CellHyperlinkValue;
+        src.value = { text: it.source.label, hyperlink: it.source.url } as ExcelJS.CellHyperlinkValue;
         src.font = { color: { argb: "FF2563EB" }, underline: true };
+      } else if (it.source.kind !== "none") {
+        src.value = it.source.label;
       }
       for (let cc = 2; cc <= 5; cc++) {
         const cell = ws.getCell(row, cc);

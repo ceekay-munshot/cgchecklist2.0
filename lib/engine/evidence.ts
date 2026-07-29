@@ -1,11 +1,22 @@
+import pLimit from "p-limit";
 import type { Company, SourceDoc } from "@prisma/client";
 import type { SourceDocType } from "@/lib/db-enums";
 import { prisma } from "@/lib/db";
 import { webResearcher } from "@/lib/scrape";
+// From its own module, not the barrel — so a test that mocks "@/lib/scrape"
+// still sees the REAL munsTools (unconfigured there, so the news sweep is
+// simply skipped). Same convention as `openai` in lib/engine/llm.ts.
+import { munsTools } from "@/lib/scrape/munsTools";
 import { callJSON } from "./llm";
 import type { ScreenerStructuredData } from "@/lib/harvest/types";
 import { computeNumeric, findRatio, findSeriesRow, getShareholdingSeries } from "./numeric";
 import { companyScaleFrom, type CompanyScale } from "./materiality";
+import {
+  freshnessNote,
+  latestDocYear,
+  newestDocs,
+  rankDocsByRecency,
+} from "./docRecency";
 import {
   kindOf,
   type EngineItem,
@@ -25,6 +36,50 @@ import {
  * some NUMERIC items (e.g. board independence) come from a document, and many
  * NUMERIC items are COMPUTED from the Tier-1 financials (no LLM).
  */
+/**
+ * Schedule III AGEING SCHEDULES — the notes-to-accounts tables that say how long
+ * a due has actually been outstanding ("less than 6 months", "more than 3
+ * years"), for both trade receivables and trade payables, plus the MSME
+ * disclosure. These are among the most analytically useful tables in an Indian
+ * annual report and no financial-database row substitutes for them, so any item
+ * about receivable/payable quality reads them directly.
+ */
+const AGEING_SECTIONS = [
+  "trade receivables ageing schedule",
+  "trade receivables ageing",
+  "ageing schedule",
+  "ageing of trade receivables",
+  "ageing of trade payables",
+  "trade payables ageing schedule",
+  "outstanding for following periods from due date of payment",
+  "outstanding for the following periods",
+  "trade receivables",
+  "trade payables",
+  "undisputed trade receivables",
+  "disputed trade receivables",
+  "micro, small and medium enterprises",
+  "dues to micro and small enterprises",
+];
+
+const AGEING_KEYWORDS = [
+  "ageing",
+  "aging",
+  "outstanding for",
+  "less than 6 months",
+  "6 months - 1 year",
+  "1-2 years",
+  "2-3 years",
+  "more than 3 years",
+  "due date of payment",
+  "undisputed",
+  "disputed",
+  "considered good",
+  "credit impaired",
+  "expected credit loss",
+  "provision for doubtful",
+  "msme",
+];
+
 const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
   // Tier-1 numeric — read or computed from structuredData (no LLM)
   "A14-01": { from: "screener", screenerFields: [{ kind: "debtToEquity", label: "Debt to equity" }] },
@@ -35,10 +90,33 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
   "A8-01": { from: "screener", screenerFields: [{ kind: "cfoToPat", label: "CFO/PAT (cumulative)" }] },
   "A8-12": { from: "screener", screenerFields: [{ kind: "cfoToEbitda", label: "CFO/EBITDA" }] },
   "A8-10": { from: "screener", screenerFields: [{ kind: "taxRate", label: "Effective tax rate" }] },
-  "A8-03": { from: "screener", screenerFields: [{ kind: "receivableDaysProxy", label: "Debtor days" }] },
+  // Receivables >6 months: the ACTUAL answer is the Schedule III ageing table
+  // (a % of receivables outstanding beyond 6 months); the Screener debtor-days
+  // proxy is only a stand-in when the filing has no ageing schedule.
+  "A8-03": {
+    from: "screener",
+    screenerFields: [{ kind: "receivableDaysProxy", label: "Debtor days" }],
+    docTypes: ["ANNUAL_REPORT"],
+    sections: AGEING_SECTIONS,
+    keywords: AGEING_KEYWORDS,
+    useGeminiNote: true,
+  },
   "A8-11": { from: "screener", screenerFields: [{ kind: "cashEpsRatio", label: "Cash EPS / EPS" }] },
-  // Screener wins (Tier-1, deterministic) — previously fell through to docs/MUNS:
-  "A8-02": { from: "screener", screenerFields: [{ kind: "seriesRow", match: /working capital days/i, label: "Working capital days" }] },
+  // Screener wins (Tier-1, deterministic) — previously fell through to docs/MUNS.
+  // Each also carries a NOTES-TO-ACCOUNTS fallback: Schedule III mandates ageing
+  // schedules for trade receivables and trade payables ("outstanding for the
+  // following periods … less than 6 months / 6 months–1 year / 1–2 / 2–3 / more
+  // than 3 years"), which is the real answer to "how long have these dues been
+  // outstanding". Screener carries no such row, so without this the item could
+  // only ever be a coarse days proxy — or nothing.
+  "A8-02": {
+    from: "screener",
+    screenerFields: [{ kind: "seriesRow", match: /working capital days/i, label: "Working capital days" }],
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [...AGEING_SECTIONS, "working capital", "trade payables", "trade payables ageing schedule"],
+    keywords: [...AGEING_KEYWORDS, "creditor days", "payable days", "working capital"],
+    useGeminiNote: true,
+  },
   "A8-05": { from: "screener", screenerFields: [{ kind: "otherIncomePctPbt", label: "Other income % of PBT" }] },
   "A10-01": {
     from: "screener",
@@ -222,15 +300,180 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
     useGeminiNote: true,
   },
   // Board-meeting attendance IS disclosed in the corporate-governance report's
-  // attendance table (not the web) — read it there first, web only as a fallback.
+  // attendance table (SEBI LODR Sch. V) — read it there first, web only as a
+  // fallback. The heading wording varies a lot between issuers (and banks label
+  // it differently again), so cover the real-world phrasings broadly: a missed
+  // heading is exactly what turns a disclosed table into a false "no data".
   "A1-07": {
     from: "document",
     docTypes: ["ANNUAL_REPORT"],
-    sections: ["attendance of directors", "attendance at board meetings", "board meeting attendance", "number of board meetings and attendance", "attendance of each director", "director attendance record"],
-    keywords: ["attendance", "board meetings held", "meetings attended", "director", "last annual general meeting", "no. of board meetings"],
+    sections: [
+      "attendance of directors",
+      "attendance at board meetings",
+      "board meeting attendance",
+      "number of board meetings and attendance",
+      "attendance of each director",
+      "director attendance record",
+      "attendance of the directors",
+      "attendance record of directors",
+      "meetings of the board and attendance",
+      "board meetings and attendance",
+      "details of board meetings",
+      "dates of the board meetings",
+      "number of meetings held and attended",
+      "meetings held and attended",
+      "attendance at the meetings",
+      "attendance particulars",
+      "composition, meetings and attendance",
+      "composition and attendance",
+      "attendance of directors at the board meetings and the last annual general meeting",
+      "no. of board meetings attended",
+    ],
+    keywords: [
+      "attendance",
+      "board meetings held",
+      "meetings attended",
+      "meetings held during the year",
+      "held and attended",
+      "director",
+      "last annual general meeting",
+      "no. of board meetings",
+      "attended out of",
+      "% of attendance",
+    ],
     useGeminiNote: true,
     webFallback: true,
     webQuery: "board meeting attendance record of directors",
+  },
+  // Reappointment / removal patterns live in the AGM notice + the Directors'
+  // Report ("directors seeking appointment/re-appointment"), NOT in the generic
+  // "board of directors" prose the section profile would otherwise grab — and
+  // the AGM notice for the CURRENT year is the one that matters.
+  "A1-10": {
+    from: "document",
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [
+      "directors seeking appointment",
+      "director seeking re-appointment",
+      "appointment and re-appointment of directors",
+      "re-appointment of directors",
+      "directors liable to retire by rotation",
+      "retire by rotation",
+      "notice of the annual general meeting",
+      "special business",
+      "changes in directors and key managerial personnel",
+      "board of directors and key managerial personnel",
+      "directors and key managerial personnel",
+    ],
+    keywords: [
+      "re-appointment",
+      "reappointment",
+      "retire by rotation",
+      "eligible for re-appointment",
+      "appointed as",
+      "ceased to be a director",
+      "resigned",
+      "special resolution",
+      "term of five",
+      "second term",
+      "permanent invitee",
+    ],
+    useGeminiNote: true,
+  },
+  // CSR spend: the statutory "Annual Report on CSR Activities" annexure carries
+  // the 2%-of-average-net-profit obligation, the amount spent and any unspent
+  // balance. Target that annexure so the % is read from the filing (with a real
+  // page citation) instead of guessed from the web.
+  "A2-03": {
+    from: "document",
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [
+      "annual report on csr activities",
+      "annual report on corporate social responsibility",
+      "corporate social responsibility",
+      "csr committee",
+      "amount spent on csr",
+      "average net profit of the company",
+      "details of csr amount spent",
+      "unspent corporate social responsibility",
+      "csr policy",
+    ],
+    keywords: [
+      "csr",
+      "corporate social responsibility",
+      "two per cent",
+      "2% of the average net profit",
+      "amount spent",
+      "unspent",
+      "prescribed csr expenditure",
+      "average net profit",
+      "section 135",
+      "ongoing project",
+    ],
+    useGeminiNote: true,
+  },
+  // "Substance vs paper" is about MEETING CADENCE + agenda depth — the number of
+  // board meetings held and the gap between them, plus what the board actually
+  // considered. Point it at the meetings disclosure rather than letting the A2
+  // committee profile answer it with committee composition.
+  "A2-04": {
+    from: "document",
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [
+      "board meetings",
+      "meetings of the board",
+      "number of board meetings",
+      "details of board meetings held",
+      "dates of the board meetings",
+      "information placed before the board",
+      "matters placed before the board",
+      "board procedure",
+      "agenda",
+      "familiarisation programme",
+    ],
+    keywords: [
+      "board meetings were held",
+      "meetings of the board were held",
+      "gap between two",
+      "not more than one hundred and twenty days",
+      "agenda",
+      "information placed before the board",
+      "minutes",
+      "board evaluation",
+      "meetings held during the year",
+    ],
+    useGeminiNote: true,
+  },
+  // Holding-structure complexity: the AOC-1 subsidiary statement / "subsidiaries,
+  // associates and joint ventures" list is the authoritative layer map. Without
+  // this the item fell through to the generic A11 profile and often came back
+  // with no citable source at all.
+  "A11-01": {
+    from: "document",
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [
+      "statement containing salient features of the financial statement of subsidiaries",
+      "form aoc-1",
+      "subsidiaries, associates and joint ventures",
+      "list of subsidiaries",
+      "subsidiary companies",
+      "names of companies which have become or ceased to be",
+      "group structure",
+      "holding company",
+      "step-down subsidiaries",
+    ],
+    keywords: [
+      "subsidiary",
+      "subsidiaries",
+      "step-down",
+      "wholly owned",
+      "associate",
+      "joint venture",
+      "holding company",
+      "% of shareholding",
+      "aoc-1",
+    ],
+    useGeminiNote: true,
   },
   // Audit-committee composition lives in a table in the corporate-governance
   // report — give it a large note window so the dedicated A2-01 extractor can
@@ -292,8 +535,33 @@ const SECTION_PROFILE: Record<
     useGeminiNote: true, // table-heavy CL note — Gemini reads the figures
   },
   A8: {
-    sections: ["material accounting policies", "significant accounting policies", "property, plant and equipment", "intangible assets", "revenue recognition"],
-    keywords: ["capitalis", "capitaliz", "accounting policy", "amortis", "depreciation", "revenue is recognised"],
+    sections: [
+      "material accounting policies",
+      "significant accounting policies",
+      "property, plant and equipment",
+      "intangible assets",
+      "revenue recognition",
+      // Notes-to-accounts tables that carry the forensic detail the policy prose
+      // never does — ageing, provisions and impairment allowances.
+      ...AGEING_SECTIONS,
+      "provisions",
+      "impairment",
+      "allowance for expected credit loss",
+      "changes in accounting policies and estimates",
+    ],
+    keywords: [
+      "capitalis",
+      "capitaliz",
+      "accounting policy",
+      "amortis",
+      "depreciation",
+      "revenue is recognised",
+      ...AGEING_KEYWORDS,
+      "written back",
+      "impairment loss",
+      "change in estimate",
+      "useful life",
+    ],
   },
   A11: {
     sections: ["investment in subsidiaries", "subsidiaries", "cash and cash equivalents", "investments"],
@@ -551,8 +819,10 @@ async function boardNamesFromFilings(runId: string, companyName: string): Promis
       orderBy: { createdAt: "asc" },
     });
     if (!docs.length) return [];
+    // Newest filing first: the board named in last year's report may already
+    // have changed, and it is the CURRENT directors we have to vet.
     const passages = extractSectionPassages(
-      docs,
+      rankDocsByRecency(docs),
       ["board of directors", "promoter", "promoters", "directors", "shareholding pattern"],
       6000,
       3000,
@@ -615,7 +885,10 @@ export function loadSubjectPeople(runId: string): Promise<string[]> {
       currentBoardFromWeb(company),
       boardNamesFromFilings(runId, company?.name ?? "the company"),
     ]);
-    return cleanNames([...webNames, ...filingNames]).slice(0, 6);
+    // Cover the WHOLE board, not a sample: the one director carrying a legal
+    // issue is not reliably in the first few names. Bounded by the same knob the
+    // research sweep uses, so the cap is set in one place.
+    return cleanNames([...webNames, ...filingNames]).slice(0, maxResearchPeople());
   })();
   peopleCache.set(runId, p);
   return p;
@@ -682,6 +955,10 @@ async function getScreenerEvidence(
   const structured: Record<string, string> = {};
   let series: Evidence["series"];
   const notes: string[] = [];
+  // When the Screener page was scraped. A re-analysis does NOT re-harvest, so a
+  // Tier-1 figure can silently be months old (the "is this pledging number
+  // current?" question). Surface it instead of leaving the reader to guess.
+  const capturedAt = typeof data.capturedAt === "string" ? data.capturedAt : null;
 
   for (const field of strategy.screenerFields ?? []) {
     if (field.kind === "ratio") {
@@ -715,7 +992,57 @@ async function getScreenerEvidence(
   if (Object.keys(structured).length === 0) {
     return { status: "not_available", from: "screener", kind, note: "structured field(s) not present on the Screener page" };
   }
-  return { status: "found", from: "screener", kind, structured, series, citation, note: notes.join("; ") || undefined };
+  const staleness = tier1StalenessNote(capturedAt);
+  if (staleness) notes.push(staleness);
+  return {
+    status: "found",
+    from: "screener",
+    kind,
+    structured,
+    series,
+    citation,
+    sourceYear: series ? periodYear(latestPeriodOf(series)) : null,
+    note: notes.join("; ") || undefined,
+  };
+}
+
+/** How old a Tier-1 scrape may be before we say so in the evidence (days). */
+const TIER1_STALE_DAYS = 45;
+
+/**
+ * A note when the Screener page behind a Tier-1 figure was scraped a while ago.
+ * Re-analysing a run does NOT re-harvest, so pledging / shareholding / ratio
+ * values can silently be months old. This makes that visible rather than
+ * presenting a stale number as current. Returns null for a fresh scrape.
+ */
+export function tier1StalenessNote(
+  capturedAt: string | null | undefined,
+  now: Date = new Date(),
+): string | null {
+  if (!capturedAt) return null;
+  const t = new Date(capturedAt).getTime();
+  if (Number.isNaN(t)) return null;
+  const days = Math.floor((now.getTime() - t) / 86_400_000);
+  if (days < TIER1_STALE_DAYS) return null;
+  return `Screener data last refreshed ${days} days ago (${capturedAt.slice(0, 10)}) — re-harvest for a current figure`;
+}
+
+/** The period label of the latest non-empty value in a series (e.g. "Sep 2025"). */
+export function latestPeriodOf(
+  series: { periods: string[]; values: Array<string | null> } | undefined,
+): string | null {
+  if (!series) return null;
+  for (let i = series.values.length - 1; i >= 0; i--) {
+    const v = series.values[i];
+    if (v != null && v.trim() !== "") return series.periods[i]?.trim() || null;
+  }
+  return null;
+}
+
+/** The 4-digit year inside a Screener period label ("Sep 2025" → 2025), else null. */
+export function periodYear(label: string | null): number | null {
+  const m = (label ?? "").match(/\b(19|20)\d{2}\b/);
+  return m ? Number(m[0]) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -756,22 +1083,48 @@ async function getDocumentEvidence(
   }
 
   const note = !!strategy.useGeminiNote;
-  // 1) Note/section-aware: locate the relevant heading and extract the whole note.
-  let passages: EvidencePassage[] = strategy.sections?.length
-    ? extractSectionPassages(
-        docs,
-        strategy.sections,
-        note ? NOTE_BUDGET_CHARS : MAX_EVIDENCE_CHARS,
-        note ? NOTE_SECTION_CHARS : SECTION_CHARS,
-      )
-    : [];
-  // 2) Fall back to keyword scoring when no heading matched.
-  if (!passages.length) {
-    passages = retrievePassages(docs, strategy.keywords ?? []);
+  const extract = (from: SourceDoc[]): EvidencePassage[] => {
+    // 1) Note/section-aware: locate the relevant heading and extract the whole note.
+    const bySection = from.length && strategy.sections?.length
+      ? extractSectionPassages(
+          from,
+          strategy.sections,
+          note ? NOTE_BUDGET_CHARS : MAX_EVIDENCE_CHARS,
+          note ? NOTE_SECTION_CHARS : SECTION_CHARS,
+          // The item's own keywords disambiguate which occurrence of a heading
+          // is the real disclosure rather than a contents-page cross-reference.
+          strategy.keywords,
+        )
+      : [];
+    // 2) Fall back to keyword scoring when no heading matched.
+    return bySection.length ? bySection : retrievePassages(from, strategy.keywords ?? []);
+  };
+
+  // RECENCY FIRST. A run holds several years of filings at once, and keyword
+  // scoring treats them equally — so last year's annual report could out-score
+  // this year's and answer the item (board composition read from FY2024-25 while
+  // the rest of the report ran on FY2025-26). For a governance checklist a
+  // stale answer is a WRONG answer, so we read the NEWEST year's documents
+  // first and only widen to the older ones when the newest genuinely doesn't
+  // carry the answer. When no document is dated (e.g. unlisted uploads) this
+  // collapses to the previous single pass — no behaviour change.
+  const ranked = rankDocsByRecency(docs);
+  const newest = newestDocs(ranked);
+  const passes = newest.length && newest.length < ranked.length ? [newest, ranked] : [ranked];
+
+  let passages: EvidencePassage[] = [];
+  for (const set of passes) {
+    passages = extract(set);
+    if (passages.length) break;
   }
   if (!passages.length) {
     return { status: "not_available", from: "document", kind, note: "no matching note/section or keyword passages" };
   }
+  // Freshness is asserted over the documents that ACTUALLY CONTRIBUTED passages
+  // — never the run's newest year. On the fallback pass the answer comes from an
+  // older filing, and telling the model "answer from FY2026" when it is holding
+  // FY2024 text invites exactly the mislabelling this whole change exists to stop.
+  const contributing = passages.map((p) => ({ name: p.citation.docName ?? null }));
   return {
     status: "found",
     from: "document",
@@ -779,11 +1132,23 @@ async function getDocumentEvidence(
     mode: note ? "note" : undefined,
     passages,
     citation: passages[0].citation,
+    sourceYear: latestDocYear(contributing),
+    freshness: freshnessNote(contributing) ?? undefined,
   };
 }
 
-/** The most note-like occurrence of a heading (its following window is digit-dense, unlike a TOC line). */
-function bestHeadingOffset(lower: string, heading: string): number {
+/**
+ * The most SUBSTANTIVE occurrence of a heading.
+ *
+ * A heading appears many times in an annual report — in the contents page, in a
+ * cross-reference, and once at the actual disclosure. Digit density alone finds
+ * financial notes well but misleads on governance tables: a "board of directors"
+ * mention next to a figures table can out-score the real composition table. So
+ * the window is scored on digits AND on how many of the item's own keywords it
+ * contains, which is what distinguishes the disclosure from a passing mention.
+ */
+function bestHeadingOffset(lower: string, heading: string, keywords: string[] = []): number {
+  const kws = keywords.map((k) => k.toLowerCase()).filter(Boolean);
   let best = -1;
   let bestScore = -1;
   let from = 0;
@@ -792,8 +1157,11 @@ function bestHeadingOffset(lower: string, heading: string): number {
     if (i < 0) break;
     const window = lower.slice(i + heading.length, i + heading.length + 1200);
     const digits = (window.match(/\d/g) ?? []).length;
-    if (digits > bestScore) {
-      bestScore = digits;
+    // Keyword hits are weighted so a term-rich window beats a merely numeric one,
+    // while digits still break ties between equally on-topic candidates.
+    const score = digits + countHits(window, kws) * 25;
+    if (score > bestScore) {
+      bestScore = score;
       best = i;
     }
     from = i + heading.length;
@@ -818,6 +1186,7 @@ function extractSectionPassages(
   headings: string[],
   budgetMax: number = MAX_EVIDENCE_CHARS,
   sectionChars: number = SECTION_CHARS,
+  keywords: string[] = [],
 ): EvidencePassage[] {
   const out: EvidencePassage[] = [];
   let budget = budgetMax;
@@ -827,7 +1196,7 @@ function extractSectionPassages(
     const lower = text.toLowerCase();
     for (const heading of headings) {
       if (out.length >= MAX_PASSAGES || budget <= 0) break;
-      const at = bestHeadingOffset(lower, heading.toLowerCase());
+      const at = bestHeadingOffset(lower, heading.toLowerCase(), keywords);
       if (at < 0) continue;
       const body = text.slice(at, at + sectionChars).trim().slice(0, budget);
       if (!body) continue;
@@ -1036,6 +1405,59 @@ const RESEARCH_ITEMS = new Set<string>([
 /** Adverse-signal terms that make a search actually hunt for problems, not PR. */
 const ADVERSE_QUERY_TERMS = "controversy OR fraud OR default OR litigation OR SEBI OR probe OR penalty OR scam";
 
+/**
+ * How a human analyst actually vets a named director: not one search, but a
+ * battery of DIFFERENT angles, because each source class indexes a different
+ * kind of trouble. Criminal reporting, regulatory orders, court records, lender
+ * distress signals and investor forums barely overlap — a person can be clean in
+ * the news and still be a respondent in a dozen IndianKanoon judgments.
+ *
+ * Each entry is a template; `{n}` is replaced with the quoted person name.
+ * Kept as data so the angles can be extended without touching the search code.
+ */
+const PERSON_RESEARCH_ANGLES: string[] = [
+  // 1. Criminal / enforcement reporting
+  `{n} India fraud OR scam OR arrested OR arrest OR jail OR jailed OR bail OR custody OR chargesheet OR FIR OR "money laundering" OR smuggling`,
+  // 2. Regulator + tribunal actions (the formal record)
+  `{n} SEBI OR CBI OR "Enforcement Directorate" OR NCLT OR NCLAT OR SFIO order penalty ban debarred disqualified`,
+  // 3. Court records — judgments name people the press never covered
+  `{n} site:indiankanoon.org`,
+  `{n} court case judgment High Court India accused respondent`,
+  // 4. Lender distress signals — suit-filed / defaulter lists
+  `{n} "wilful defaulter" OR "suit filed" OR CIBIL OR "loan default" OR insolvency OR "auction notice"`,
+  // 5. Investor forums + governance commentary
+  `{n} director promoter valuepickr forum governance concern`,
+  // 6. Plain background — roles, resignations, other boards
+  `{n} director profile resignation stepped down board of directors India`,
+];
+
+/** How many named people a person-history item researches. */
+function maxResearchPeople(): number {
+  const n = Number(process.env.RESEARCH_MAX_PEOPLE);
+  return Number.isFinite(n) && n > 0 ? n : 8;
+}
+
+/** Upper bound on searches for one item, so a big board can't stall a run. */
+function maxResearchQueries(): number {
+  const n = Number(process.env.RESEARCH_MAX_QUERIES);
+  return Number.isFinite(n) && n > 0 ? n : 40;
+}
+
+/** How many pooled web results a research item reads (an actual dig, not a peek). */
+function maxResearchPassages(): number {
+  const n = Number(process.env.RESEARCH_MAX_PASSAGES);
+  return Number.isFinite(n) && n > 0 ? n : 20;
+}
+
+/** How far back a person's track record is searched. Old conduct is the point. */
+function historyLookbackYears(): number {
+  const n = Number(process.env.RESEARCH_LOOKBACK_YEARS);
+  return Number.isFinite(n) && n > 0 ? n : 15;
+}
+
+/** Concurrent web searches — polite to the providers, still fast enough. */
+const SEARCH_CONCURRENCY = 4;
+
 /** Exchange/filing hosts — the company's own disclosures, not independent reputation signals. */
 const FILING_HOSTS = ["bseindia.com", "nseindia.com", "sebi.gov.in"];
 function isFilingHost(url: string): boolean {
@@ -1067,13 +1489,28 @@ export function researchQueriesFor(
   // never names this company (the AFCOM cross-entity case). We DON'T anchor these
   // to the company (that would defeat the point); the extractor's cross-entity
   // grounding + the red cross-check keep a same-named stranger out.
+  //
+  // Every person gets the FULL angle battery (criminal, regulatory, court
+  // records, lender distress, forums, background) rather than one generic query:
+  // a director's baggage usually sits in exactly one of those source classes and
+  // is invisible in the others. Bounded so a 12-person board can't stall a run.
   if (PROMOTER_ELSEWHERE_ITEMS.has(item.id)) {
-    for (const name of people.slice(0, 3)) {
-      queries.push(`"${name}" India ${ADVERSE_QUERY_TERMS}`);
-      queries.push(`"${name}" promoter director valuepickr`);
+    const budget = maxResearchQueries();
+    for (const name of people.slice(0, maxResearchPeople())) {
+      for (const angle of PERSON_RESEARCH_ANGLES) {
+        if (queries.length >= budget) break;
+        queries.push(angle.replace("{n}", `"${name}"`));
+      }
+      if (queries.length >= budget) break;
     }
   }
   return [...new Set(queries.filter(Boolean))];
+}
+
+/** A YYYY-MM-DD window reaching `years` back from today — for date-scoped news. */
+export function historyWindow(years: number, now: Date = new Date()): { fromDate: string; toDate: string } {
+  const from = new Date(Date.UTC(now.getUTCFullYear() - years, now.getUTCMonth(), now.getUTCDate()));
+  return { fromDate: from.toISOString().slice(0, 10), toDate: now.toISOString().slice(0, 10) };
 }
 
 async function getWebEvidence(
@@ -1087,9 +1524,30 @@ async function getWebEvidence(
   const queries = researchQueriesFor(item, company, topic, people);
   if (!queries.length) return { status: "not_available", from: "web", kind, note: "no company/query for web fallback" };
   const isResearch = RESEARCH_ITEMS.has(item.id);
+  const isPerson = PROMOTER_ELSEWHERE_ITEMS.has(item.id);
 
-  // Run every angle, pool the hits, de-dupe by URL (a real dig, not one shallow query).
-  const searches = await Promise.all(queries.map((q) => webResearcher.search(q)));
+  // Run every angle, pool the hits, de-dupe by URL (a real dig, not one shallow
+  // query). Bounded concurrency keeps a 40-query person sweep polite to the
+  // search providers instead of firing them all at once.
+  const limit = pLimit(SEARCH_CONCURRENCY);
+  const searchTasks = queries.map((q) => limit(() => webResearcher.search(q)));
+  // A person's adverse history is usually OLD — a default in 2013, a case filed
+  // in 2016. Default web search skews recent, so person items ALSO run a
+  // date-scoped news sweep reaching back years (MUNS tools is the only
+  // researcher with a dated news index). Best-effort: a failure just adds nothing.
+  if (isPerson && munsTools.isConfigured()) {
+    const window = historyWindow(historyLookbackYears());
+    for (const name of people.slice(0, maxResearchPeople())) {
+      searchTasks.push(
+        limit(() =>
+          munsTools
+            .newsSearch(`"${name}" ${ADVERSE_QUERY_TERMS}`, window)
+            .catch(() => ({ status: "not_available" as const, query: name, results: [] })),
+        ),
+      );
+    }
+  }
+  const searches = await Promise.all(searchTasks);
   const seen = new Set<string>();
   const pooled: { url: string; title?: string; snippet?: string }[] = [];
   let firstError: string | undefined;
@@ -1113,15 +1571,18 @@ async function getWebEvidence(
     // items are about a DIFFERENT company linked by the promoter, so a subject match
     // would drop the signal; (b) for research items we drop the company's OWN filing
     // hosts (exchanges) — reputation must come from independent news/forums, not PR.
-    const crossEntity = PROMOTER_ELSEWHERE_ITEMS.has(item.id);
+    const crossEntity = isPerson;
     const relevant = pooled.filter(
       (h) =>
         !isBlockedHost(h.url) &&
         !(isResearch && isFilingHost(h.url)) &&
         (crossEntity || webHitRelevant(`${h.title ?? ""} ${h.snippet ?? ""} ${h.url}`, company)),
     );
-    // Research items read MORE (a real dig): up to 5 snippet passages vs 3.
-    let passages: EvidencePassage[] = relevant.slice(0, isResearch ? 5 : 3).map((h) => ({
+    // Read DEEP on research items. One or two snippets is a peek, not a check:
+    // an adverse item is often the 15th result, so a person-history item reads
+    // the whole pooled set (tunable) rather than the top handful.
+    const take = isPerson ? maxResearchPassages() : isResearch ? 8 : 3;
+    let passages: EvidencePassage[] = relevant.slice(0, take).map((h) => ({
       text: [h.title, h.snippet].filter(Boolean).join(" — ").trim(),
       citation: { sourceUrl: h.url },
     }));

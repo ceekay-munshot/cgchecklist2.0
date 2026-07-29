@@ -135,6 +135,18 @@ export interface Evidence {
   passages?: EvidencePassage[];
   /** The primary citation to attach to the result. */
   citation?: EvidenceCitation;
+  /**
+   * The year the retrieved evidence covers (from the source document's own
+   * label, or the Screener page's latest period). Recency is a first-class
+   * property here: a governance answer read off last year's filing is a WRONG
+   * answer, not a slightly-stale one.
+   */
+  sourceYear?: number | null;
+  /**
+   * Instruction handed to the extractor naming the year it must answer from, so
+   * a comparative prior-year column on the same page can't be quoted as current.
+   */
+  freshness?: string;
   /** Subject company name — anchors the extractor so it can't drift to a namesake. */
   companyName?: string;
   /**

@@ -13,6 +13,73 @@ import { isListedOnlyItem, LISTED_ONLY_NA_VERDICT } from "@/lib/engine/applicabi
 
 export type FlagName = "GREEN" | "RED" | "NEUTRAL" | "NOT_AVAILABLE";
 
+/** Where an answer came from, in a form the reader can act on. */
+export type SourceKind = "document" | "web" | "research" | "screener" | "none";
+
+export interface ReportSource {
+  page: number | null;
+  /**
+   * A link the reader can actually open — http(s) ONLY. Internal locators
+   * (`upload://…`, `derived://…`) are stored on a SourceDoc but are meaningless
+   * in a browser, so they never surface as a link.
+   */
+  url: string | null;
+  /** The source document's name, when the answer came from a harvested filing. */
+  doc: string | null;
+  /** Always populated: what to show when there is no clickable link. */
+  label: string;
+  kind: SourceKind;
+}
+
+/** Only an http(s) URL is a link a reader can follow. */
+function httpUrl(raw: string | null | undefined): string | null {
+  const u = (raw ?? "").trim();
+  return /^https?:\/\//i.test(u) ? u : null;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * Describe an item's source so EVERY answered row can show one.
+ *
+ * A verdict without a traceable source is not usable by an analyst, but a
+ * citation used to be rendered only when a URL existed — so an answer taken
+ * from a harvested PDF (name + page known) or from web research (no single
+ * canonical URL) appeared to have no source at all. We therefore always
+ * produce a LABEL, and expose a `url` only when it is genuinely followable.
+ * Pure, so the report page, the Excel export and the HTML export can't drift.
+ */
+export function describeSource(input: {
+  doc: string | null;
+  page: number | null;
+  url: string | null;
+  provider: string | null;
+}): ReportSource {
+  const url = httpUrl(input.url);
+  const doc = input.doc;
+  const page = input.page;
+  const provider = (input.provider ?? "").toLowerCase();
+  const pageSuffix = page != null ? ` · p.${page}` : "";
+
+  if (doc) return { page, url, doc, label: `${doc}${pageSuffix}`, kind: "document" };
+  if (url) return { page, url, doc, label: `${hostOf(url)}${pageSuffix}`, kind: "web" };
+  // No document and no link: say HOW it was established rather than nothing.
+  if (provider.includes("muns")) {
+    return { page, url, doc, label: "Web research — no single citable page", kind: "research" };
+  }
+  if (provider.includes("deterministic")) {
+    return { page, url, doc, label: "Screener financial data", kind: "screener" };
+  }
+  if (page != null) return { page, url, doc, label: `p.${page}`, kind: "document" };
+  return { page, url, doc, label: "Source not recorded", kind: "none" };
+}
+
 export interface ReportItem {
   id: string;
   item: string;
@@ -37,7 +104,7 @@ export interface ReportItem {
   evidenceQuote: string | null;
   /** Structured breakdown (e.g. per-director overboarding), when present. */
   table: DataTable | null;
-  source: { page: number | null; url: string | null; doc: string | null };
+  source: ReportSource;
 }
 
 /** A harvested document the run had access to (for the report's source list). */
@@ -176,11 +243,12 @@ export async function loadReport(tickerOrRunId: string): Promise<CompanyReport |
           // A structured table rides in evidenceQuote behind a marker — split it out.
           table: parseTable(r?.evidenceQuote),
           evidenceQuote: parseTable(r?.evidenceQuote) ? null : (r?.evidenceQuote ?? null),
-          source: {
+          source: describeSource({
             page: r?.sourcePage ?? null,
             url: r?.sourceUrl ?? null,
             doc: (r?.sourceDocId ? docById.get(r.sourceDocId)?.name : null) ?? null,
-          },
+            provider: r?.providerUsed ?? null,
+          }),
         };
       });
     return { code: s.code, name: s.name, items: secItems, counts: countItems(secItems) };
@@ -214,7 +282,9 @@ export async function loadReport(tickerOrRunId: string): Promise<CompanyReport |
     lastProcessedAt: run.lastProcessedAt?.toISOString() ?? null,
     summary,
     sections: reportSections,
-    documents: docs.map((d) => ({ name: d.name, type: d.type, url: d.sourceUrl || null, pages: d.pages ?? null })),
+    // Only followable links — an uploaded/derived doc's internal locator
+    // (`upload://…`) would render as a dead link in the documents panel.
+    documents: docs.map((d) => ({ name: d.name, type: d.type, url: httpUrl(d.sourceUrl), pages: d.pages ?? null })),
     answered,
     total: allItems.length,
   };

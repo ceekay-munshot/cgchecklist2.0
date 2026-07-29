@@ -159,7 +159,10 @@ export async function assignFlag(
   // value). Runs first so numeric sanity holds regardless of output_format.
   const custom = CUSTOM_NUMERIC[item.id];
   if (custom && num != null) {
-    const c = custom(num);
+    // Pass the raw value too: an item answerable from more than one source can
+    // arrive in different units (a % from the filing vs days from Screener), and
+    // the rule must see which one it is holding.
+    const c = custom(num, analysis.value);
     return applyGate(item, { flag: c.flag, reason: c.reason }, confirmNumericRed(c.flag, item, analysis));
   }
 

@@ -28,9 +28,13 @@ function itemRow(it: ReportItem): string {
     it.confidence == null
       ? ""
       : `<span class="conf">${it.confidence >= 0.8 ? "high" : it.confidence >= 0.45 ? "med" : "low"}</span>`;
+  // Always show the source: a link when it can be opened, otherwise the
+  // document + page (or how the finding was established).
   const src = it.source.url
-    ? `<a class="src" href="${esc(it.source.url)}" target="_blank" rel="noreferrer">source ↗${it.source.page != null ? ` p.${it.source.page}` : ""}</a>`
-    : "";
+    ? `<a class="src" href="${esc(it.source.url)}" target="_blank" rel="noreferrer">${esc(it.source.label)} ↗</a>`
+    : it.source.kind === "none"
+      ? ""
+      : `<span class="src">${esc(it.source.label)}</span>`;
   const badges =
     (it.isNonNegotiable ? `<span class="badge nn">non-negotiable</span>` : "") +
     (it.needsReview ? `<span class="badge nr">needs review</span>` : "");

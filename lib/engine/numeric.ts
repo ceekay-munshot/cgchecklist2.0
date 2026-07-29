@@ -187,7 +187,15 @@ export function computeNumeric(
 // (so the generic threshold parser can't compare them). Keyed by item id.
 // ---------------------------------------------------------------------------
 
-export const CUSTOM_NUMERIC: Record<string, (n: number) => NumericClassification> = {
+/**
+ * A deterministic classifier for one item. `value` is the raw extracted string
+ * the number came from — needed when the SAME item can be answered in different
+ * UNITS depending on which source answered it (see A8-03), and a unit mix-up
+ * would silently invert the flag.
+ */
+export type CustomNumericRule = (n: number, value?: string | null) => NumericClassification;
+
+export const CUSTOM_NUMERIC: Record<string, CustomNumericRule> = {
   // A8-10 Effective tax rate — near India's ~25% statutory rate is fine; a large
   // (persistent, unexplained) deviation is the red flag.
   "A8-10": (n) => {
@@ -195,8 +203,22 @@ export const CUSTOM_NUMERIC: Record<string, (n: number) => NumericClassification
     if (n < 10 || n > 45) return { flag: "RED", reason: `Effective tax rate ${n}% deviates sharply from the ~25% statutory rate.` };
     return { flag: "NEUTRAL", reason: `Effective tax rate ${n}% is somewhat off the ~25% statutory rate.` };
   },
-  // A8-03 Receivables >6-month ageing, proxied by debtor days (DSO); 6 months ≈ 182 days.
-  "A8-03": (n) => {
+  // A8-03 Receivables >6-month ageing. TWO possible units, and confusing them
+  // inverts the flag: the Schedule III ageing schedule in the annual report gives
+  // the real answer as a PERCENTAGE of receivables (checklist band: <5-10% green,
+  // >20-25% red), while the Screener fallback can only offer DEBTOR DAYS as a
+  // proxy (6 months ≈ 182 days). Read as days, "30% outstanding beyond 6 months"
+  // would score a comfortable GREEN when it is actually a RED — so decide the
+  // unit from the value text before comparing anything.
+  "A8-03": (n, value) => {
+    const v = (value ?? "").toLowerCase();
+    const isPercent = v.includes("%") || /per ?cent/.test(v);
+    const isDays = /\bdays?\b/.test(v);
+    if (isPercent && !isDays) {
+      if (n < 10) return { flag: "GREEN", reason: `${n}% of receivables are older than 6 months — well within the <5-10% band.` };
+      if (n > 20) return { flag: "RED", reason: `${n}% of receivables are older than 6 months — above the >20-25% red band; collection quality is a concern.` };
+      return { flag: "NEUTRAL", reason: `${n}% of receivables are older than 6 months — between the green (<10%) and red (>20%) bands.` };
+    }
     if (n < 45) return { flag: "GREEN", reason: `Debtor days ${n} — fast collection, little >6-month ageing (DSO proxy).` };
     if (n > 150) return { flag: "RED", reason: `Debtor days ${n} — slow collection, likely significant >6-month receivables (DSO proxy).` };
     return { flag: "NEUTRAL", reason: `Debtor days ${n} — moderate collection period (DSO proxy for >6-month ageing).` };
