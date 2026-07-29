@@ -15,6 +15,7 @@ vi.mock("./llm", () => ({ callJSON: vi.fn() }));
 import {
   buildWebQuery,
   evidenceStrategyFor,
+  hasNoPromoter,
   getEvidence,
   historyWindow,
   latestPeriodOf,
@@ -539,5 +540,26 @@ describe("getEvidence", () => {
     expect(ev.mode).toBe("note"); // routed to Gemini note reading
     expect(ev.passages?.[0].citation.page).toBe(210);
     expect(ev.passages?.[0].text).toContain("Claims against the Company");
+  });
+});
+
+describe("hasNoPromoter — never had one vs sold down to zero", () => {
+  it("recognises a widely-held, professionally-managed company", () => {
+    // HDFC Bank, ICICI, ITC, L&T, Infosys all report 0% promoter holding. Read
+    // against the checklist's "<26% is a red" band that accuses them of a
+    // collapsing promoter stake they never had.
+    expect(hasNoPromoter(["0.00", "0.00", "0.00", "0.00"])).toBe(true);
+    expect(hasNoPromoter([null, "0.00", "", "0.00"])).toBe(true);
+  });
+
+  it("does NOT excuse a promoter who actually exited — that is a real red", () => {
+    expect(hasNoPromoter(["40.00", "31.00", "12.00", "0.00"])).toBe(false);
+    expect(hasNoPromoter(["0.00", "0.00", "5.00"])).toBe(false);
+  });
+
+  it("stays out of the way for a normal promoter-held company", () => {
+    expect(hasNoPromoter(["72.30", "72.10", "71.77"])).toBe(false);
+    expect(hasNoPromoter([])).toBe(false);
+    expect(hasNoPromoter([null, null])).toBe(false);
   });
 });

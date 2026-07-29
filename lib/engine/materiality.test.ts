@@ -33,6 +33,24 @@ describe("extractAmountCr", () => {
   it("returns the LARGEST amount mentioned (conservative)", () => {
     expect(extractAmountCr("Rs 26 crore in FY2026 (down from Rs 7,508 crore in FY2025)")).toBe(7508);
   });
+  it("scales every Indian rupee unit to crore", () => {
+    // The biggest exposures are written in the biggest units, so recognising
+    // only "crore" meant the most material figures read as NO amount at all
+    // and could never fire — the miss ran one way.
+    expect(extractAmountCr("Rs 1.2 lakh crore of contingent liabilities")).toBe(120_000);
+    expect(extractAmountCr("₹3.5 thousand crore")).toBe(3_500);
+    expect(extractAmountCr("₹45,000 million")).toBe(4_500);
+    expect(extractAmountCr("₹1.5 billion")).toBe(150);
+    expect(extractAmountCr("₹500 lakh")).toBe(5);
+  });
+  it("never converts a FOREIGN-currency amount as if it were rupees", () => {
+    // We hold no exchange rate; USD 300m is ~₹2,500cr, not ₹30cr, and guessing
+    // either way would corrupt the materiality percentage.
+    expect(extractAmountCr("USD 300 million")).toBeNull();
+    expect(extractAmountCr("$300 million")).toBeNull();
+    // …but a rupee figure alongside one is still read.
+    expect(extractAmountCr("USD 300 million (Rs 2,500 crore)")).toBe(2500);
+  });
   it("returns null when there is no crore amount", () => {
     expect(extractAmountCr("benchmarked, performance-linked")).toBeNull();
     expect(extractAmountCr(null)).toBeNull();

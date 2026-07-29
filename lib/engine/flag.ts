@@ -23,6 +23,13 @@ export interface FlagContext {
   scale?: CompanyScale | null;
   /** True when the evidence came from web research (news/blogs/search snippets). */
   web?: boolean;
+  /**
+   * Why this item's checklist BAND does not apply to this kind of company (a
+   * lender's leverage, a widely-held company's promoter stake). Present ⇒ report
+   * the figure as NEUTRAL with the explanation rather than comparing it against
+   * a band that was never written for it.
+   */
+  notMeaningful?: string;
 }
 
 type JudgeFlag = "GREEN" | "RED" | "NEUTRAL";
@@ -141,6 +148,20 @@ export async function assignFlag(
 ): Promise<FlagResult> {
   if (isNotAvailable(analysis.value)) {
     return applyGate(item, { flag: "NOT_AVAILABLE", reason: "No evidence available." });
+  }
+
+  // The figure is real, but the checklist band behind it was written for a
+  // different kind of company — a manufacturer's leverage, a promoter-controlled
+  // shareholding. Comparing anyway produces a CONFIDENT RED on a company doing
+  // nothing wrong (every bank and NBFC on leverage; every widely-held company on
+  // promoter stake). Report the number with the caveat instead. This can only
+  // ever soften a flag to NEUTRAL — it never manufactures one.
+  if (context.notMeaningful) {
+    return applyGate(item, {
+      flag: "NEUTRAL",
+      reason: `${analysis.value} — not flagged: ${context.notMeaningful}.`,
+      provider: "deterministic",
+    });
   }
 
   const num = parseNumericValue(analysis.value);

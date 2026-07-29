@@ -955,6 +955,10 @@ async function getScreenerEvidence(
   const structured: Record<string, string> = {};
   let series: Evidence["series"];
   const notes: string[] = [];
+  // Set when the figure is real but its checklist band does not apply to this
+  // kind of company — the flag engine then reports NEUTRAL with the reason
+  // rather than a confidently wrong red.
+  let notMeaningful: string | undefined;
   // When the Screener page was scraped. A re-analysis does NOT re-harvest, so a
   // Tier-1 figure can silently be months old (the "is this pledging number
   // current?" question). Surface it instead of leaving the reader to guess.
@@ -970,6 +974,12 @@ async function getScreenerEvidence(
         const latest = latestNonNull(s.values);
         if (latest != null) structured[field.label] = latest;
         series = { label: field.label, periods: s.periods, values: s.values };
+        // A company that NEVER had a promoter reads as "0% promoter holding",
+        // which the checklist's "<26% is a red" band condemns as a collapsing
+        // promoter stake. See hasNoPromoter().
+        if (field.series === "promoters" && hasNoPromoter(s.values)) {
+          notMeaningful = NO_PROMOTER_REASON;
+        }
       }
     } else if (field.kind === "seriesRow") {
       // A whole financial-table row read as a multi-year series (trend items).
@@ -985,6 +995,7 @@ async function getScreenerEvidence(
       if (c) {
         structured[field.label] = c.value;
         if (c.note) notes.push(c.note);
+        if (c.notMeaningful) notMeaningful = c.notMeaningful;
       }
     }
   }
@@ -1002,8 +1013,33 @@ async function getScreenerEvidence(
     series,
     citation,
     sourceYear: series ? periodYear(latestPeriodOf(series)) : null,
+    notMeaningful,
     note: notes.join("; ") || undefined,
   };
+}
+
+/** Explanation attached to a promoter-holding item at a company with no promoter. */
+export const NO_PROMOTER_REASON =
+  "the company has no identified promoter (professionally managed and widely held), " +
+  "so a promoter-shareholding band does not apply";
+
+/**
+ * Does this promoter-holding series mean "there has never been a promoter",
+ * rather than "the promoter sold down"?
+ *
+ * The distinction decides the flag. A widely-held, professionally-managed
+ * company — HDFC Bank, ICICI, ITC, L&T, Infosys — reports 0% promoter holding
+ * throughout, and reading that against the checklist's "<26% is a red" band
+ * accuses it of a collapsing promoter stake it never had. But a promoter who
+ * ACTUALLY exited (40% → 0%) is a genuine red, so we require the holding to be
+ * ~zero across the WHOLE series, not just at the end. Pure + exported for tests.
+ */
+export function hasNoPromoter(values: Array<string | null>): boolean {
+  const nums = values
+    .map((v) => (v == null || v.trim() === "" ? null : Number(v.replace(/[,%\s]/g, ""))))
+    .filter((n): n is number => n != null && Number.isFinite(n));
+  if (!nums.length) return false;
+  return nums.every((n) => n < 0.5);
 }
 
 /** How old a Tier-1 scrape may be before we say so in the evidence (days). */

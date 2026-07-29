@@ -1,6 +1,14 @@
 import { describe, it, expect } from "vitest";
 import type { ScreenerStructuredData } from "@/lib/harvest/types";
-import { computeNumeric, CUSTOM_NUMERIC, CUSTOM_SERIES, findSeriesRow, reconcileDebtWithTier1 } from "./numeric";
+import {
+  computeNumeric,
+  CUSTOM_NUMERIC,
+  CUSTOM_SERIES,
+  findSeriesRow,
+  isFinancialCompany,
+  parseScreenerNumber,
+  reconcileDebtWithTier1,
+} from "./numeric";
 
 const DATA = {
   ticker: "X",
@@ -63,6 +71,14 @@ describe("computeNumeric — deterministic Tier-1 computations", () => {
   });
   it("debt to equity from balance sheet (A14-01)", () => {
     expect(computeNumeric(DATA, "debtToEquity")?.value).toBe("0.10"); // 50/(10+490)
+  });
+  it("reads an accounting negative written in parentheses", () => {
+    // "(1,234)" is how every Indian financial statement writes -1234; read
+    // literally it is not a number, so the figure silently left every ratio.
+    expect(parseScreenerNumber("(1,234)")).toBe(-1234);
+    expect(parseScreenerNumber("(12.5)")).toBe(-12.5);
+    expect(parseScreenerNumber("-343")).toBe(-343);
+    expect(parseScreenerNumber("1,234")).toBe(1234);
   });
   it("returns null when the series is genuinely absent", () => {
     const empty = { ...DATA, cashFlow: undefined, profitLoss: undefined } as unknown as ScreenerStructuredData;
@@ -188,5 +204,59 @@ describe("reconcileDebtWithTier1 — numeric sanity cross-check", () => {
     expect(reconcileDebtWithTier1(true, 3)).toBe("trust_doc");
     expect(reconcileDebtWithTier1(false, 0.11)).toBe("trust_doc");
     expect(reconcileDebtWithTier1(true, null)).toBe("trust_doc");
+  });
+});
+
+describe("sector awareness — a lender is not a manufacturer", () => {
+  // Screener gives a bank/NBFC a Deposits row and "Financing Profit" lines; no
+  // manufacturer has either. Detecting from the company's OWN statements means
+  // this holds for any lender without a hardcoded name or sector list.
+  const bank = {
+    ...DATA,
+    balanceSheet: {
+      periods: ["Mar 2025", "Mar 2026"],
+      rows: [
+        { label: "Equity Capital", values: ["765", "765"] },
+        { label: "Reserves", values: ["440000", "500000"] },
+        { label: "Deposits", values: ["2300000", "2700000"] },
+        { label: "Borrowings", values: ["600000", "660000"] },
+      ],
+    },
+    cashFlow: {
+      periods: ["Mar 2025", "Mar 2026"],
+      rows: [{ label: "Cash from Operating Activity", values: ["-120000", "-90000"] }],
+    },
+    profitLoss: {
+      periods: ["Mar 2025", "Mar 2026"],
+      rows: [
+        { label: "Net Profit", values: ["60000", "70000"] },
+        { label: "Financing Profit", values: ["90000", "100000"] },
+        { label: "Operating Profit", values: ["95000", "105000"] },
+      ],
+    },
+  } as unknown as ScreenerStructuredData;
+
+  it("identifies a lender from its own financial statements", () => {
+    expect(isFinancialCompany(bank)).toBe(true);
+    expect(isFinancialCompany(DATA as unknown as ScreenerStructuredData)).toBe(false);
+  });
+
+  it("still computes leverage but marks the band inapplicable", () => {
+    // Borrowing IS the business model — the checklist's ">2 is red" band would
+    // condemn every bank, NBFC and HFC in the country.
+    const de = computeNumeric(bank, "debtToEquity");
+    expect(de?.value).toBeTruthy();
+    expect(de?.notMeaningful).toMatch(/business model/i);
+  });
+
+  it("does not let a growing loan book read as a cash-flow failure", () => {
+    // A healthy lender's operating cash flow goes NEGATIVE precisely when it
+    // grows — under the raw band that is a red for doing well.
+    expect(computeNumeric(bank, "cfoToPat")?.notMeaningful).toMatch(/loan book/i);
+    expect(computeNumeric(bank, "cfoToEbitda")?.notMeaningful).toBeTruthy();
+  });
+
+  it("leaves a non-financial company's metrics untouched", () => {
+    expect(computeNumeric(DATA as unknown as ScreenerStructuredData, "cfoToPat")?.notMeaningful).toBeUndefined();
   });
 });

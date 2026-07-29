@@ -302,3 +302,46 @@ describe("non-negotiable gate", () => {
     expect(r.gatePass).toBeNull();
   });
 });
+
+describe("inapplicable bands — the number is real, the comparison is not", () => {
+  const nbfc = item({ id: "A14-01", outputFormat: "D/E ratio", greenFlag: "<0.5–1.0", redFlag: ">2 / rising" });
+
+  it("does not red-flag a lender for being levered", async () => {
+    // D/E 3.75 is ordinary for an NBFC and squarely inside the checklist's red
+    // band — which was written for a manufacturer. Left alone this condemns
+    // every bank, NBFC and HFC in the country.
+    const r = await assignFlag(nbfc, { value: "3.75", confidence: "high" }, {
+      notMeaningful: "borrowing IS the business model of a bank/NBFC",
+    });
+    expect(r.flag).toBe("NEUTRAL");
+    expect(r.reason).toContain("3.75"); // the figure is still reported
+    expect(r.reason).toMatch(/business model/i);
+    expect(llm.reasoning.completeJSON).not.toHaveBeenCalled(); // deterministic
+  });
+
+  it("still fires the red when the band DOES apply", async () => {
+    const r = await assignFlag(nbfc, { value: "3.75", confidence: "high" }, {});
+    expect(r.flag).toBe("RED");
+  });
+
+  it("does not resurrect an item that had no evidence at all", async () => {
+    const r = await assignFlag(nbfc, { value: "not available", confidence: "low" }, {
+      notMeaningful: "borrowing IS the business model of a bank/NBFC",
+    });
+    expect(r.flag).toBe("NOT_AVAILABLE");
+  });
+
+  it("clears the promoter-holding red for a company that never had a promoter", async () => {
+    const a3 = item({
+      id: "A3-01",
+      outputFormat: "% + trend",
+      greenFlag: "Stable/rising, >50%",
+      redFlag: "Steady decline / sharp drops / <26%",
+    });
+    const r = await assignFlag(a3, { value: "0.00 as of Sep 2025 (stable)", confidence: "high" }, {
+      notMeaningful: "the company has no identified promoter (professionally managed and widely held)",
+    });
+    expect(r.flag).toBe("NEUTRAL");
+    expect(r.reason).toMatch(/no identified promoter/i);
+  });
+});

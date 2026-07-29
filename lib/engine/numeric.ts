@@ -10,6 +10,12 @@ export function parseScreenerNumber(s: string | null | undefined): number | null
   if (s == null) return null;
   const cleaned = s.replace(/[,₹%]/g, "").replace(/\s+/g, "").trim();
   if (!cleaned || cleaned === "-") return null;
+  // Accounting convention: a negative is written in PARENTHESES. Read as-is,
+  // "(1,234)" is not a number at all and the figure silently vanishes — taking
+  // a negative cash flow or an accumulated deficit out of every ratio built on
+  // it, which reads as "data missing" rather than "the number is negative".
+  const paren = cleaned.match(/^\((\d+(?:\.\d+)?)\)$/);
+  if (paren) return -Number(paren[1]);
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
 }
@@ -103,8 +109,61 @@ const DEP_RE = /depreciation/i;
 const OTHER_INCOME_RE = /other income/i;
 const PBT_RE = /profit before tax|\bpbt\b/i;
 
+// ---------------------------------------------------------------------------
+// Sector awareness — the checklist's numeric bands assume a MANUFACTURING /
+// SERVICES balance sheet, and applying them to a lender is not a near-miss, it
+// inverts the answer:
+//   · Leverage IS the business model. An NBFC at D/E 3.75 is ordinary; the
+//     checklist's ">2 is red" band condemns every bank, NBFC and HFC.
+//   · Operating cash flow goes NEGATIVE precisely when a healthy lender GROWS
+//     its loan book, so CFO/PAT and CFO/EBITDA red-flag success.
+// These produced confident reds on the strongest financial institutions. The
+// number is still computed and shown — it just cannot decide a flag on its own.
+// ---------------------------------------------------------------------------
+
+/**
+ * Is this a bank / NBFC / HFC / insurer? Decided from the company's OWN
+ * financial statements rather than a hardcoded name or sector string, so it
+ * holds for any lender: only a financial company reports customer DEPOSITS, and
+ * Screener labels a lender's margin lines "Financing Profit / Financing Margin".
+ */
+export function isFinancialCompany(data: ScreenerStructuredData): boolean {
+  const hasDeposits = !!rowFor(data.balanceSheet, /^\s*deposits\b/i);
+  const hasFinancingLines = !!rowFor(data.profitLoss, /financing (profit|margin)/i);
+  const looksFinancial = /\b(bank|nbfc|non[- ]banking financ|housing finance|insurance|financial services)\b/i.test(
+    `${data.about ?? ""} ${data.name ?? ""}`,
+  );
+  return hasDeposits || hasFinancingLines || looksFinancial;
+}
+
+/** Metrics whose checklist band is structurally wrong for a lender. */
+const NOT_MEANINGFUL_FOR_FINANCIALS: Partial<Record<ComputedNumericKind, string>> = {
+  debtToEquity:
+    "borrowing IS the business model of a bank/NBFC, so the checklist's manufacturing leverage band does not apply",
+  cfoToPat:
+    "a lender's operating cash flow turns negative precisely when it GROWS its loan book, so the accruals band does not apply",
+  cfoToEbitda:
+    "a lender's operating cash flow tracks loan-book growth rather than earnings conversion, so this band does not apply",
+  receivableDaysProxy:
+    "a lender has no trade receivables; debtor days are not a meaningful ageing proxy",
+};
+
 /** Compute a numeric field from the harvested financials. */
 export function computeNumeric(
+  data: ScreenerStructuredData,
+  kind: ComputedNumericKind,
+): { value: string; note?: string; notMeaningful?: string } | null {
+  // Compute the figure regardless (an analyst still wants to see it) but mark
+  // it so the flag engine reports NEUTRAL with the reason instead of a red.
+  const exemption = isFinancialCompany(data) ? NOT_MEANINGFUL_FOR_FINANCIALS[kind] : undefined;
+  if (exemption) {
+    const raw = computeRawNumeric(data, kind);
+    return raw ? { ...raw, notMeaningful: exemption } : null;
+  }
+  return computeRawNumeric(data, kind);
+}
+
+function computeRawNumeric(
   data: ScreenerStructuredData,
   kind: ComputedNumericKind,
 ): { value: string; note?: string } | null {

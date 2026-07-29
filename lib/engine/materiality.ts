@@ -104,20 +104,61 @@ export function companyScaleFrom(data: ScreenerStructuredData): CompanyScale {
 }
 
 /**
+ * Indian financial writing expresses the same amount in several units, and only
+ * "crore" used to be recognised — so "Rs 1.2 lakh crore" of contingent
+ * liabilities read as NO AMOUNT AT ALL and the item fell through to "materiality
+ * unverified". The biggest exposures are exactly the ones written in the biggest
+ * units, so the miss ran one way: a genuinely material figure could never fire.
+ *
+ * Every unit is scaled to ₹ crore. Longest units are listed first so "lakh
+ * crore" is never read as a bare "lakh".
+ */
+const UNIT_TO_CRORE: Array<{ re: RegExp; scale: number }> = [
+  { re: /^(?:lakh|lac)\s*crores?\b/i, scale: 100_000 },
+  { re: /^thousand\s*crores?\b/i, scale: 1_000 },
+  { re: /^crores?\b/i, scale: 1 },
+  { re: /^cr\b/i, scale: 1 },
+  { re: /^trillions?\b/i, scale: 100_000 },
+  { re: /^(?:billions?|bn)\b/i, scale: 100 },
+  { re: /^(?:millions?|mn)\b/i, scale: 0.1 },
+  { re: /^(?:lakhs?|lacs?)\b/i, scale: 0.01 },
+];
+
+const AMOUNT_UNIT_RE =
+  /([\d][\d,]*(?:\.\d+)?)\s*((?:lakh|lac|thousand)\s*crores?|crores?|cr\b|trillions?|billions?|bn\b|millions?|mn\b|lakhs?|lacs?)/gi;
+
+// A foreign-currency amount must NOT be scaled as if it were rupees — "USD 300
+// million" is ~₹2,500cr, not ₹30cr, and we hold no exchange rate. Skip it and
+// let another figure (or "materiality unverified") decide.
+const FOREIGN_CURRENCY_RE = /(?:usd|us\$|eur|gbp|jpy|aed|sgd|\$|€|£|¥)\s*$/i;
+
+function scaleToCrore(unit: string): number | null {
+  const u = unit.trim();
+  for (const { re, scale } of UNIT_TO_CRORE) if (re.test(u)) return scale;
+  return null;
+}
+
+/**
  * The largest ₹-crore amount mentioned in a fact/evidence string. Unit-anchored
- * (only numbers immediately before "crore"/"cr"), so it ignores bare counts and
- * tolerates the rupee symbol being captured as Rs/₹/H/$ (e.g. "H226 crore").
+ * (only numbers carrying an explicit unit), so it ignores bare counts and
+ * tolerates the rupee symbol being captured as Rs/₹/H (e.g. "H226 crore").
  * Taking the LARGEST is conservative: if even the biggest figure is immaterial,
- * the item is safely green.
+ * the item is safely green — and an implausibly large one is caught separately
+ * by `isPlausibleAmount`.
  */
 export function extractAmountCr(text: string | null | undefined): number | null {
   if (!text) return null;
-  const re = /([\d][\d,]*(?:\.\d+)?)\s*(?:crore|cr\b)/gi;
+  AMOUNT_UNIT_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   let max: number | null = null;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = AMOUNT_UNIT_RE.exec(text)) !== null) {
+    const preceding = text.slice(Math.max(0, m.index - 10), m.index);
+    if (FOREIGN_CURRENCY_RE.test(preceding)) continue;
     const n = parseScreenerNumber(m[1]);
-    if (n != null && (max == null || n > max)) max = n;
+    const scale = scaleToCrore(m[2]);
+    if (n == null || scale == null) continue;
+    const cr = n * scale;
+    if (max == null || cr > max) max = cr;
   }
   return max;
 }

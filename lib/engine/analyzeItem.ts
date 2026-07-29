@@ -72,24 +72,56 @@ async function extract<T>(
   }
 }
 
-/** Concatenate retrieved passages into a compact, citation-tagged prompt block. */
+/**
+ * Concatenate retrieved passages into a compact, citation-tagged prompt block.
+ * Each is NUMBERED so the model can say which one it answered from — see
+ * `citationFor`.
+ */
 function passagesBlock(passages: EvidencePassage[]): string {
   return passages
-    .map((p) => {
+    .map((p, i) => {
       const tag = [p.citation.docName, p.citation.page != null ? `p.${p.citation.page}` : null]
         .filter(Boolean)
         .join(" ");
-      return `[${tag || p.citation.sourceUrl || "source"}]\n${p.text}`;
+      return `[SOURCE ${i + 1}${tag || p.citation.sourceUrl ? ` · ${tag || p.citation.sourceUrl}` : ""}]\n${p.text}`;
     })
     .join("\n\n");
 }
 
-function citationForPage(evidence: Evidence, page: number | null | undefined): EvidenceCitation | undefined {
+/** The instruction that makes the model attribute its answer to one passage. */
+const CITE_SOURCE_INSTRUCTION =
+  `CITATION: set "sourceIndex" to the NUMBER of the [SOURCE n] block you actually ` +
+  `took the answer from. This becomes the citation shown to the reader, so it must ` +
+  `be the passage that genuinely supports the finding — not the first one.\n`;
+
+/**
+ * The citation for an answer.
+ *
+ * Preference order: the passage the model SAYS it used, then a passage matching
+ * the page it cited, then the primary citation. Without the first of those, a
+ * web-researched item always cited the first pooled search result — and since a
+ * person-history sweep now pools ~20 results, the citation was usually a page
+ * that had nothing to do with the finding.
+ */
+function citationFor(
+  evidence: Evidence,
+  page: number | null | undefined,
+  sourceIndex?: number | null,
+): EvidenceCitation | undefined {
+  const passages = evidence.passages ?? [];
+  if (sourceIndex != null && sourceIndex >= 1 && sourceIndex <= passages.length) {
+    return passages[sourceIndex - 1].citation;
+  }
   if (page != null) {
-    const hit = evidence.passages?.find((p) => p.citation.page === page);
+    const hit = passages.find((p) => p.citation.page === page);
     if (hit) return hit.citation;
   }
-  return evidence.citation ?? evidence.passages?.[0]?.citation;
+  return evidence.citation ?? passages[0]?.citation;
+}
+
+/** Back-compat shim for the structured extractors, which cite by page only. */
+function citationForPage(evidence: Evidence, page: number | null | undefined): EvidenceCitation | undefined {
+  return citationFor(evidence, page);
 }
 
 function firstNonNull(values: Array<string | null>): string | null {
@@ -765,6 +797,8 @@ interface QualExtract {
   rationale?: string;
   evidenceQuote?: string;
   page?: number | null;
+  /** Which [SOURCE n] block the answer came from — drives the citation. */
+  sourceIndex?: number | null;
 }
 
 const QUAL_SCHEMA = {
@@ -777,6 +811,7 @@ const QUAL_SCHEMA = {
     rationale: { type: "string" },
     evidenceQuote: { type: "string" },
     page: { type: ["integer", "null"] },
+    sourceIndex: { type: ["integer", "null"] },
   },
   required: ["relevant", "found"],
   additionalProperties: false,
@@ -896,7 +931,9 @@ async function analyzeQualitative(item: EngineItem, evidence: Evidence): Promise
     `If the excerpts genuinely don't answer it, set "found" to false. Set "confident" ` +
     `to false when the passage is on-topic but thin (we keep a low-confidence verdict ` +
     `rather than discarding it). Put the exact supporting sentence (<=240 chars) in ` +
-    `"evidenceQuote" and its page in "page".\n\n` +
+    `"evidenceQuote" and its page in "page".\n` +
+    CITE_SOURCE_INSTRUCTION +
+    `\n` +
     passagesBlock(passages);
 
   const res = await extract<QualExtract>(role, { prompt, temperature: 0 }, QUAL_SCHEMA);
@@ -910,7 +947,7 @@ async function analyzeQualitative(item: EngineItem, evidence: Evidence): Promise
     value: data.value,
     rationale: cleanRationale(data.rationale),
     evidenceQuote: data.evidenceQuote,
-    citation: citationForPage(evidence, data.page),
+    citation: citationFor(evidence, data.page, data.sourceIndex),
     confidence,
     providerUsed: provider,
   };
@@ -954,7 +991,9 @@ async function analyzeNote(item: EngineItem, evidence: Evidence): Promise<Analys
     `if shown) and note the trend. RELEVANCE: set "relevant" to false ONLY if these ` +
     `excerpts are clearly a different note. ${absenceClause} Set "confident" to false if ` +
     `the figures are unclear/partial. Put the exact supporting line in "evidenceQuote" ` +
-    `and its page in "page".\n\n` +
+    `and its page in "page".\n` +
+    CITE_SOURCE_INSTRUCTION +
+    `\n` +
     passagesBlock(passages);
 
   // Gemini (longContext) is best at reconstructing flattened tables; the quota
@@ -968,7 +1007,7 @@ async function analyzeNote(item: EngineItem, evidence: Evidence): Promise<Analys
     value: data.value,
     rationale: cleanRationale(data.rationale),
     evidenceQuote: data.evidenceQuote,
-    citation: citationForPage(evidence, data.page),
+    citation: citationFor(evidence, data.page, data.sourceIndex),
     confidence: data.confident === false ? "low" : "medium",
     providerUsed: provider,
   };

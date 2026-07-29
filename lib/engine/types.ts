@@ -147,6 +147,14 @@ export interface Evidence {
    * a comparative prior-year column on the same page can't be quoted as current.
    */
   freshness?: string;
+  /**
+   * Set when the figure is genuine but its checklist BAND does not apply to this
+   * kind of company — a lender's leverage, a widely-held company's promoter
+   * stake. The flag engine then reports NEUTRAL with this reason instead of a
+   * confidently wrong RED. It never turns a red into a green: it removes a
+   * comparison that was never valid.
+   */
+  notMeaningful?: string;
   /** Subject company name — anchors the extractor so it can't drift to a namesake. */
   companyName?: string;
   /**
