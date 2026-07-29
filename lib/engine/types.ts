@@ -95,6 +95,28 @@ export interface EvidenceStrategy {
    * note pages.
    */
   useGeminiNote?: boolean;
+  /**
+   * This item's ANSWER is a figures statement ("₹226cr of guarantees, up from
+   * ₹180cr"), so it must be judged in prose rather than compared against the
+   * checklist's numeric band — the first number in the sentence is an amount,
+   * not the ratio the band describes.
+   *
+   * Kept SEPARATE from `useGeminiNote`, which only chooses how the evidence is
+   * RETRIEVED. Conflating them meant that pointing an item at a note to improve
+   * its retrieval silently switched it from deterministic to LLM-judged, which
+   * is how a stable NEUTRAL became a confident RED.
+   */
+  figuresNote?: boolean;
+  /**
+   * Read EVERY year's filings, not just the newest.
+   *
+   * Most items want the current position, but some are inherently about a
+   * PATTERN OR EVENT HISTORY — an auditor who resigned two years ago, a
+   * director-resignation pattern, a change in accounting policy. The newest
+   * annual report simply doesn't restate those, so reading it alone loses a
+   * finding that the run genuinely holds.
+   */
+  readAllYears?: boolean;
   /** Allow a web fallback when the primary (document) source yields nothing. */
   webFallback?: boolean;
   /** Extra query terms for the web fallback (combined with the company name). */

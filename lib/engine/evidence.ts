@@ -80,6 +80,30 @@ const AGEING_KEYWORDS = [
   "msme",
 ];
 
+/**
+ * Items that are inherently about a PATTERN OR EVENT HISTORY rather than the
+ * current position — an auditor who resigned two years ago, a run of
+ * independent-director exits, a change in accounting policy, a multi-year trend.
+ *
+ * Reading only the newest annual report is right for "how independent is the
+ * board TODAY", but wrong here: this year's report simply doesn't restate an
+ * event from two years ago, so the newest-first pass silently DROPS a finding
+ * the run genuinely holds. (Auditor resignation went from a real finding to "no
+ * data" for exactly this reason.) These items read every year's filings.
+ */
+const HISTORY_ITEMS = new Set<string>([
+  "A1-09", // independent-director resignation pattern
+  "A1-10", // reappointment / removal patterns
+  "A4-01", // auditor identity & ROTATION (the rotation happened in an earlier year)
+  "A4-03", // auditor tenure
+  "A4-04", // auditor resignation & reasons
+  "A7a-02", // contingent-liability trend over time
+  "A8-07", // policy / estimate / year-end changes
+  "A8-08", // depreciation-rate consistency
+  "A8-09", // provisioning adequacy (write-backs show up across years)
+  "A10-01", // dividend-policy consistency
+]);
+
 const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
   // Tier-1 numeric — read or computed from structuredData (no LLM)
   "A14-01": { from: "screener", screenerFields: [{ kind: "debtToEquity", label: "Debt to equity" }] },
@@ -126,6 +150,61 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
     sections: ["dividend distribution policy", "dividend", "directors' report"],
     keywords: ["dividend", "payout", "per equity share", "final dividend", "interim dividend", "dividend declared"],
   },
+  // A1-02 / A1-03 — the chairman's and MD/CEO's identity. The board-composition
+  // table names both with their categories ("Part-time Chairman, Non-Executive";
+  // "Managing Director & CEO"), which is what the name-comparing extractor needs;
+  // generic "board of directors" prose describes only one of them and invites a
+  // confidently wrong answer about whether the roles are split.
+  "A1-02": {
+    from: "document",
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [
+      "composition of the board",
+      "composition and category of directors",
+      "board of directors and their category",
+      "category of directors",
+      "chairman and managing director",
+      "board composition",
+      "corporate governance",
+      "board of directors",
+    ],
+    keywords: [
+      "chairman",
+      "chairperson",
+      "managing director",
+      "md & ceo",
+      "chief executive officer",
+      "non-executive",
+      "executive director",
+      "part-time chairman",
+      "category",
+    ],
+    useGeminiNote: true,
+  },
+  "A1-03": {
+    from: "document",
+    docTypes: ["ANNUAL_REPORT"],
+    sections: [
+      "composition of the board",
+      "composition and category of directors",
+      "category of directors",
+      "board composition",
+      "chairman",
+      "corporate governance",
+      "board of directors",
+    ],
+    keywords: [
+      "chairman",
+      "chairperson",
+      "non-executive",
+      "independent",
+      "part-time chairman",
+      "executive chairman",
+      "category",
+      "promoter",
+    ],
+    useGeminiNote: true,
+  },
   // Numeric-from-document (keyword retrieval — already validated correct)
   "A1-01": {
     from: "document",
@@ -162,6 +241,7 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
     sections: ["payments to the auditor", "payment to auditors", "auditor's remuneration", "remuneration to auditors", "payment to statutory auditor"],
     keywords: ["audit fee", "statutory audit", "tax audit", "other services", "reimbursement of expenses", "limited review"],
     useGeminiNote: true,
+    figuresNote: true,
   },
   "A4-07": {
     from: "document",
@@ -169,6 +249,7 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
     sections: ["payments to the auditor", "payment to auditors", "auditor's remuneration", "remuneration to auditors", "payment to statutory auditor"],
     keywords: ["audit fee", "statutory audit", "remuneration", "fees", "other services"],
     useGeminiNote: true,
+    figuresNote: true,
   },
   // Inter-corporate loans / Sec-186 — loans, guarantees & investments note.
   "A11-03": {
@@ -177,6 +258,7 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
     sections: ["loans, guarantees and investments", "particulars of loans", "loans given", "section 186", "investments made during the year"],
     keywords: ["loan", "inter-corporate", "section 186", "guarantee", "investment in", "deposits placed"],
     useGeminiNote: true,
+    figuresNote: true,
   },
   // Share-capital note: one-vote ordinary shares (A3-04) / no preferential or
   // discounted insider issuance (A3-05) → read the rights & changes-in-capital text.
@@ -502,7 +584,14 @@ const STRATEGY_BY_ID: Record<string, EvidenceStrategy> = {
  */
 const SECTION_PROFILE: Record<
   string,
-  { sections?: string[]; keywords?: string[]; docTypes?: SourceDocType[]; useGeminiNote?: boolean }
+  {
+    sections?: string[];
+    keywords?: string[];
+    docTypes?: SourceDocType[];
+    useGeminiNote?: boolean;
+    /** The section's answers are ₹-figures statements — judge them in prose. */
+    figuresNote?: boolean;
+  }
 > = {
   A2: {
     sections: ["audit committee", "nomination and remuneration committee", "stakeholders relationship committee", "corporate social responsibility committee", "risk management committee", "composition of the committees"],
@@ -516,6 +605,7 @@ const SECTION_PROFILE: Record<
     sections: ["related party transactions", "related party disclosures", "transactions with related parties"],
     keywords: ["related party", "related parties", "arm's length", "key managerial personnel", "ordinary course of business", "subsidiaries"],
     useGeminiNote: true, // table-heavy RPT note — Gemini reads the figures
+    figuresNote: true, // answers are ₹ amounts, not the band's ratio
   },
   A6: {
     sections: ["nomination and remuneration policy", "remuneration of directors", "managerial remuneration", "remuneration to key managerial"],
@@ -533,6 +623,7 @@ const SECTION_PROFILE: Record<
     ],
     keywords: ["contingent", "guarantee", "claims not acknowledged as debt", "commitments", "contingencies", "disputed", "demand", "litigation"],
     useGeminiNote: true, // table-heavy CL note — Gemini reads the figures
+    figuresNote: true, // answers are ₹ amounts, not the band's ratio
   },
   A8: {
     sections: [
@@ -651,6 +742,8 @@ function defaultStrategy(item: EngineItem): EvidenceStrategy {
       sections: profile.sections,
       keywords: Array.from(new Set([...(profile.keywords ?? []), ...keywordsFromItem(item)])).slice(0, 12),
       useGeminiNote: profile.useGeminiNote,
+      figuresNote: profile.figuresNote,
+      readAllYears: HISTORY_ITEMS.has(item.id),
     };
   }
   if (kindOf(item) === "NUMERIC") {
@@ -673,7 +766,12 @@ function defaultStrategy(item: EngineItem): EvidenceStrategy {
 
 /** Pure routing function — pick where an item's evidence comes from. */
 export function evidenceStrategyFor(item: EngineItem): EvidenceStrategy {
-  const base = STRATEGY_BY_ID[item.id] ?? defaultStrategy(item);
+  const explicit = STRATEGY_BY_ID[item.id];
+  // History items read every year regardless of which strategy defines them, so
+  // the exemption can't be forgotten when an explicit strategy is added later.
+  const base = explicit
+    ? { ...explicit, readAllYears: explicit.readAllYears ?? HISTORY_ITEMS.has(item.id) }
+    : defaultStrategy(item);
   // Web/market-data items: try the document, then web; an empty result is an
   // EXPECTED NA (honest gap), not a failure.
   const webQuery = WEB_ONLY_ITEMS[item.id];
@@ -1145,7 +1243,7 @@ async function getDocumentEvidence(
   // carry the answer. When no document is dated (e.g. unlisted uploads) this
   // collapses to the previous single pass — no behaviour change.
   const ranked = rankDocsByRecency(docs);
-  const newest = newestDocs(ranked);
+  const newest = strategy.readAllYears ? [] : newestDocs(ranked);
   const passes = newest.length && newest.length < ranked.length ? [newest, ranked] : [ranked];
 
   let passages: EvidencePassage[] = [];
@@ -1183,7 +1281,11 @@ async function getDocumentEvidence(
  * the window is scored on digits AND on how many of the item's own keywords it
  * contains, which is what distinguishes the disclosure from a passing mention.
  */
-function bestHeadingOffset(lower: string, heading: string, keywords: string[] = []): number {
+function bestHeadingHit(
+  lower: string,
+  heading: string,
+  keywords: string[] = [],
+): { offset: number; score: number } | null {
   const kws = keywords.map((k) => k.toLowerCase()).filter(Boolean);
   let best = -1;
   let bestScore = -1;
@@ -1202,7 +1304,7 @@ function bestHeadingOffset(lower: string, heading: string, keywords: string[] = 
     }
     from = i + heading.length;
   }
-  return best;
+  return best < 0 ? null : { offset: best, score: bestScore };
 }
 
 function pageAtOffset(text: string, offset: number): number | null {
@@ -1224,25 +1326,60 @@ function extractSectionPassages(
   sectionChars: number = SECTION_CHARS,
   keywords: string[] = [],
 ): EvidencePassage[] {
-  const out: EvidencePassage[] = [];
-  let budget = budgetMax;
+  // Collect EVERY heading hit first, then keep the best-scoring ones.
+  //
+  // Taking the first headings that happened to match meant a note-budgeted item
+  // (only ~2 passages fit) could spend both on weak early matches — a mention in
+  // the contents page, a passing cross-reference — while the heading that names
+  // the actual table, further down the list, never got read. In a 400-page bank
+  // annual report that is the difference between a full attendance table and
+  // "no data". Ranking by how much the window looks like the disclosure fixes it.
+  interface Candidate {
+    score: number;
+    order: number;
+    doc: SourceDoc;
+    text: string;
+    at: number;
+  }
+  const candidates: Candidate[] = [];
+  let order = 0;
   for (const doc of docs) {
     const text = doc.extractedText ?? "";
     if (!text) continue;
     const lower = text.toLowerCase();
     for (const heading of headings) {
-      if (out.length >= MAX_PASSAGES || budget <= 0) break;
-      const at = bestHeadingOffset(lower, heading.toLowerCase(), keywords);
-      if (at < 0) continue;
-      const body = text.slice(at, at + sectionChars).trim().slice(0, budget);
-      if (!body) continue;
-      budget -= body.length;
-      out.push({
-        text: body,
-        citation: { sourceDocId: doc.id, sourceUrl: doc.sourceUrl, page: pageAtOffset(text, at), docType: doc.type as SourceDocType, docName: doc.name },
-      });
+      const hit = bestHeadingHit(lower, heading.toLowerCase(), keywords);
+      if (!hit) continue;
+      candidates.push({ score: hit.score, order: order++, doc, text, at: hit.offset });
     }
+  }
+  // Best first; ties keep document (recency) then heading-list order, so a more
+  // specific heading still wins over a generic one at equal evidence.
+  candidates.sort((a, b) => (b.score - a.score) || (a.order - b.order));
+
+  const out: EvidencePassage[] = [];
+  const seen = new Set<string>();
+  let budget = budgetMax;
+  for (const c of candidates) {
     if (out.length >= MAX_PASSAGES || budget <= 0) break;
+    // Several headings often resolve to the same place in the document; keeping
+    // both would burn the budget on one passage twice.
+    const key = `${c.doc.id}:${Math.floor(c.at / 500)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const body = c.text.slice(c.at, c.at + sectionChars).trim().slice(0, budget);
+    if (!body) continue;
+    budget -= body.length;
+    out.push({
+      text: body,
+      citation: {
+        sourceDocId: c.doc.id,
+        sourceUrl: c.doc.sourceUrl,
+        page: pageAtOffset(c.text, c.at),
+        docType: c.doc.type as SourceDocType,
+        docName: c.doc.name,
+      },
+    });
   }
   return out;
 }

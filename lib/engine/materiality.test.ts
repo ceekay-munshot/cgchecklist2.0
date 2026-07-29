@@ -11,6 +11,9 @@ import {
   extractAmountCr,
   goodwillImpairmentFlag,
   guardAmount,
+  holdingStructureFlag,
+  csrSpendFlag,
+  promoterHoldingFlag,
   isPlausibleAmount,
   parseIndependenceRatio,
   statesNil,
@@ -269,5 +272,90 @@ describe("chairmanMdSeparationFlag (A1-02) — split roles ≠ red", () => {
   });
   it("REDs genuine Chairman–MD duality", () => {
     expect(chairmanMdSeparationFlag("The same person is Chairman and Managing Director", null).flag).toBe("RED");
+  });
+});
+
+describe("A3-01 — a company with no promoter has not lost its promoter", () => {
+  it("clears the red however the item was answered", () => {
+    // The Tier-1 guard only sees the Screener shareholding series, but this item
+    // is usually answered from WEB research at a company that has no promoter
+    // row at all — so the check has to work on the finding's own words too.
+    const r = promoterHoldingFlag(
+      "0% promoter holding (FY2026-27)",
+      "HDFC Bank is a professionally-managed entity with no promoter group.",
+    );
+    expect(r?.flag).toBe("NEUTRAL");
+    expect(r?.reason).toMatch(/no identified promoter/i);
+  });
+
+  it("declines — leaving the normal band to judge — when a promoter exists", () => {
+    expect(promoterHoldingFlag("72.3% promoter holding (stable)", "Promoters hold 72.3%.")).toBeNull();
+    // "Professionally managed" said of a company that still holds 45% is not a
+    // no-promoter case, so the rule must not swallow it.
+    expect(promoterHoldingFlag("45% promoter holding", "professionally-managed group")).toBeNull();
+  });
+
+  it("still lets a genuine sell-down be judged normally", () => {
+    // No no-promoter language → the rule declines → classifyNumeric reds it.
+    expect(promoterHoldingFlag("12% promoter holding (declining)", "Promoters sold down from 40%.")).toBeNull();
+  });
+});
+
+describe("A11-01 — layers are depth, entities are breadth", () => {
+  it("never reds a bare COUNT OF ENTITIES", () => {
+    // "15 affiliated entities" was read as "15 layers" and fired a confident RED
+    // on an ordinary two-tier bank group.
+    const r = holdingStructureFlag("15 affiliated entities", "HDFC Bank has 15 subsidiaries and associates.");
+    expect(r?.flag).toBe("NEUTRAL");
+    expect(r?.reason).toMatch(/breadth, not the pyramiding/i);
+  });
+
+  it("classifies on depth when depth is actually stated", () => {
+    expect(holdingStructureFlag("2-layer structure", "")?.flag).toBe("GREEN");
+    expect(holdingStructureFlag("6 layers of holding companies", "")?.flag).toBe("RED");
+    expect(holdingStructureFlag("4 tier structure", "")?.flag).toBe("NEUTRAL");
+  });
+
+  it("declines when the finding says nothing about structure", () => {
+    expect(holdingStructureFlag("not available", "")).toBeNull();
+  });
+});
+
+describe("A2-03 — CSR is judged on the shortfall, not the size of the cheque", () => {
+  it("does not read a rupee amount as a percentage", () => {
+    // "₹1,316 crore" compared against the "≥2%" band sails past it — a GREEN
+    // that would pass on literally any spend.
+    const r = csrSpendFlag("₹1,316.18 crore CSR spend (FY2025-26)", "The Bank has met its CSR obligation in full.");
+    expect(r?.flag).toBe("GREEN");
+    expect(r?.reason).toMatch(/2% mandate/i);
+  });
+
+  it("reds an unexplained shortfall and softens an explained one", () => {
+    expect(csrSpendFlag("₹40cr unspent", "₹40 crore remained unspent.")?.flag).toBe("RED");
+    expect(
+      csrSpendFlag("₹40cr unspent", "₹40 crore unspent, transferred to the Unspent CSR Account for ongoing projects.")
+        ?.flag,
+    ).toBe("NEUTRAL");
+  });
+
+  it("treats an explicitly nil unspent balance as compliance, not a shortfall", () => {
+    expect(csrSpendFlag("₹1,068cr spent", "Unspent amount: Nil.")?.flag).toBe("GREEN");
+  });
+});
+
+describe("A8-06 — a denial of impairment is the good news, not the bad", () => {
+  it("reads 'no impairment charge' as clean", () => {
+    // The denial uses the very word the matcher looked for, so the cleanest
+    // possible disclosure scored as evidence OF impairment.
+    expect(goodwillImpairmentFlag("No impairment charge through FY25 and FY26", "")?.flag).toBe("GREEN");
+    expect(goodwillImpairmentFlag("Goodwill is not impaired", "goodwill carrying value reviewed")?.flag).toBe("GREEN");
+    expect(goodwillImpairmentFlag("Nil impairment", "no impairment loss was recognised on goodwill")?.flag).toBe("GREEN");
+  });
+
+  it("still reds a REAL impairment", () => {
+    expect(
+      goodwillImpairmentFlag("₹450cr goodwill impairment", "The Group recognised an impairment loss on goodwill of ₹450 crore.")
+        ?.flag,
+    ).toBe("RED");
   });
 });

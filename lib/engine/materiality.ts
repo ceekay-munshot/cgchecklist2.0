@@ -453,8 +453,21 @@ export function chairmanMdSeparationFlag(value: string, evidenceQuote: string | 
 export function goodwillImpairmentFlag(value: string, evidenceQuote: string | null | undefined): MaterialityResult {
   const ev = (evidenceQuote ?? "").toLowerCase();
   const both = `${value} ${ev}`.toLowerCase();
-  if (statesNil(both) || /\bno goodwill\b|goodwill[^.]{0,20}\b(nil|none|no impair)/.test(both)) {
-    return { flag: "GREEN", reason: `No goodwill / no impairment reported (${value}).` };
+  // A DENIAL of impairment is the favourable answer, and it is written using the
+  // very word we search for: "no impairment charge was recognised", "goodwill is
+  // not impaired", "nil impairment". Matching on the bare stem `impair` counts
+  // that denial as evidence OF impairment — turning the cleanest possible
+  // disclosure into a neutral, or a red once the quote also says "goodwill".
+  // Read the negation FIRST.
+  const impairmentDenied =
+    /\b(no|nil|not|never|without)\b[\w\s,'’-]{0,30}\bimpair/.test(both) ||
+    /\bimpair\w*\b[\w\s,'’-]{0,20}\b(nil|none|not (recognis|recogniz|required|identified))/.test(both);
+  if (
+    statesNil(both) ||
+    impairmentDenied ||
+    /\bno goodwill\b|goodwill[^.]{0,20}\b(nil|none|no impair)/.test(both)
+  ) {
+    return { flag: "GREEN", reason: `No goodwill impairment reported (${value}).` };
   }
   // A PURCHASE / addition of fixed or intangible assets is capex, not an impairment.
   const purchase = /\b(purchas|addition|acquir|bought|capital expenditure|capex|invest(?:ing|ment) in)/.test(ev);
@@ -469,13 +482,137 @@ export function goodwillImpairmentFlag(value: string, evidenceQuote: string | nu
   return { flag: "NEUTRAL", reason: `No clear goodwill impairment identified (${value}).` };
 }
 
+/**
+ * A3-01 Promoter holding trend. The band ("<26% is a red") assumes there IS a
+ * promoter whose stake can fall. A professionally-managed, widely-held company —
+ * HDFC Bank, ICICI, ITC, L&T, Infosys — reports 0% and gets condemned for a
+ * collapse that never happened.
+ *
+ * The Tier-1 path already guards this from the shareholding SERIES, but the item
+ * is often answered from WEB research instead (no Screener promoter row at a
+ * company that has no promoters), and that path never saw the guard. So the
+ * check also runs here, on the finding's own words, making it independent of
+ * which source answered.
+ *
+ * Returns null — deferring to the normal numeric classification — whenever a
+ * real promoter exists, so a genuine sell-down still reds.
+ */
+export function promoterHoldingFlag(
+  value: string,
+  evidenceQuote: string | null | undefined,
+): MaterialityResult | null {
+  const text = `${value} ${evidenceQuote ?? ""}`.toLowerCase();
+  const noPromoterLanguage =
+    /\b(no promoter|without a promoter|no identified promoter|promoter[- ]less|professionally[- ]managed|no promoter group|promoter group[:\s-]*(nil|none|not applicable)|widely held)\b/.test(
+      text,
+    );
+  if (!noPromoterLanguage) return null;
+  // Guard only when the holding really is ~zero — a company that still HAS a
+  // promoter, described loosely as "professionally managed", is classified normally.
+  const pct = parseFirstPercent(text);
+  if (pct != null && pct >= 1) return null;
+  return {
+    flag: "NEUTRAL",
+    reason:
+      `The company has no identified promoter (professionally managed and widely held), so a ` +
+      `promoter-shareholding band does not apply — this is not a promoter sell-down (${value}).`,
+  };
+}
+
+/** The first percentage in a text, e.g. "0% promoter holding" → 0. */
+function parseFirstPercent(text: string): number | null {
+  const m = text.match(/(\d+(?:\.\d+)?)\s*%/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * A11-01 Holding-structure complexity. The checklist asks for the number of
+ * LAYERS ("≤2–3, simple"), but an extractor naturally reports the number of
+ * ENTITIES — and "15 subsidiaries" read as "15 layers" is a confident RED on a
+ * perfectly ordinary two-tier group. Depth and breadth are different questions:
+ * a bank with fifteen direct subsidiaries is flat, not pyramided.
+ *
+ * So: classify on LAYERS when the finding actually states a depth, and never
+ * turn a bare entity count into a red.
+ */
+export function holdingStructureFlag(
+  value: string,
+  evidenceQuote: string | null | undefined,
+): MaterialityResult | null {
+  const text = `${value} ${evidenceQuote ?? ""}`.toLowerCase();
+  const layers = text.match(/(\d+)[\s-]*(?:layer|tier|level)/);
+  if (layers) {
+    const n = Number(layers[1]);
+    if (n <= 3) return { flag: "GREEN", reason: `Simple ${n}-layer holding structure (${value}).` };
+    if (n >= 5) return { flag: "RED", reason: `Deep ${n}-layer holding structure — ownership is hard to trace (${value}).` };
+    return { flag: "NEUTRAL", reason: `${n}-layer holding structure — moderately complex (${value}).` };
+  }
+  // No depth stated. If all we have is a COUNT OF ENTITIES, that is not this
+  // item's metric — say so rather than treating breadth as depth.
+  const entities = /\b(entit|subsidiar|affiliat|associate|joint venture|step[- ]down|group compan)/.test(text);
+  if (entities) {
+    return {
+      flag: "NEUTRAL",
+      reason:
+        `Structure described by entity COUNT, not by layer depth — a count of subsidiaries is ` +
+        `breadth, not the pyramiding this item measures; not flagged (${value}).`,
+    };
+  }
+  return null;
+}
+
+/**
+ * A2-03 CSR committee & spend. The band is "≥2% of average net profit spent
+ * properly" — a PERCENTAGE — but the finding is almost always a ₹ amount
+ * ("₹1,316 crore"). Compared numerically, ₹1,316 sails past "≥2" and returns a
+ * GREEN that is arithmetically meaningless: it would pass on any spend at all.
+ *
+ * Decide on what the disclosure actually says instead: an unspent shortfall is
+ * the governance question, not the size of the cheque.
+ */
+export function csrSpendFlag(
+  value: string,
+  evidenceQuote: string | null | undefined,
+): MaterialityResult | null {
+  const text = `${value} ${evidenceQuote ?? ""}`.toLowerCase();
+  // An explicitly NIL unspent balance IS the compliance statement — nothing was
+  // left unspent, so the obligation was met however large the cheque was.
+  const nilUnspent =
+    /\bunspent[^.]{0,40}\b(nil|none|zero|not applicable|₹?0(?:\.0+)?)\b/.test(text) ||
+    /\b(nil|no)\b[^.]{0,20}\bunspent\b/.test(text);
+  if (nilUnspent) {
+    return { flag: "GREEN", reason: `CSR obligation met — no unspent balance (${value}).` };
+  }
+  const shortfall =
+    /\b(unspent|shortfall|short[- ]spent|not spent|underspent|below the (prescribed|required|statutory))\b/.test(text);
+  if (shortfall) {
+    const explained = /\b(ongoing project|transferred to|reason|due to|carried forward|unspent csr account)\b/.test(text);
+    return explained
+      ? { flag: "NEUTRAL", reason: `CSR spend fell short of the 2% obligation, with a stated reason (${value}).` }
+      : { flag: "RED", reason: `CSR spend fell short of the 2% obligation with no reason disclosed (${value}).` };
+  }
+  if (/\b(met|fully spent|has spent|exceed|in excess of|complied|at least 2%|2% of the average net profit)\b/.test(text)) {
+    return { flag: "GREEN", reason: `CSR obligation met — spend at or above the 2% mandate with no unspent balance (${value}).` };
+  }
+  return null;
+}
+
+/**
+ * Deterministic rules keyed by item. Returning NULL means "this rule has no
+ * opinion here" and the normal classification continues — which lets a rule
+ * guard ONE specific misreading (a company with no promoter at all) without
+ * taking over the item for every other company.
+ */
 export const CATEGORICAL_RULES: Record<
   string,
-  (value: string, evidenceQuote: string | null | undefined) => MaterialityResult
+  (value: string, evidenceQuote: string | null | undefined) => MaterialityResult | null
 > = {
   "A1-02": chairmanMdSeparationFlag,
   "A2-01": auditCommitteeFlag,
+  "A2-03": csrSpendFlag,
+  "A3-01": promoterHoldingFlag,
   "A3-05": cheapInsiderEquityFlag,
   "A4-05": auditOpinionFlag,
   "A8-06": goodwillImpairmentFlag,
+  "A11-01": holdingStructureFlag,
 };

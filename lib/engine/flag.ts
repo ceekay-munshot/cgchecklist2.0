@@ -189,10 +189,13 @@ export async function assignFlag(
 
   // Categorical compliance rule (e.g. A2-01 audit committee): decide
   // deterministically so an over-strict LLM judge can't red a compliant fact.
+  // A rule may return null to DECLINE — it then guards only the case it knows
+  // about (a company with no promoter) and leaves every other company to the
+  // normal classification below.
   const categorical = CATEGORICAL_RULES[item.id];
   if (categorical) {
     const c = categorical(analysis.value, analysis.evidenceQuote);
-    return applyGate(item, { flag: c.flag, reason: c.reason, provider: "deterministic" });
+    if (c) return applyGate(item, { flag: c.flag, reason: c.reason, provider: "deterministic" });
   }
 
   // Amount-based item (contingent liabilities, guarantees, RPT amounts, royalty):
@@ -204,14 +207,18 @@ export async function assignFlag(
   }
 
   // NUMERIC items with a clean parseable number are classified deterministically
-  // against their green/red bands — EXCEPT note items, whose value is a figures
-  // statement judged qualitatively. When the extractor returned a value WITHOUT a
-  // clean number (e.g. "Full attendance", "not overboarded"), we no longer
-  // dead-end with a "could not parse a number" verdict: we fall through to the
-  // qualitative judge below, which reads the value + evidence against the item's
-  // descriptions and returns a real green/red/neutral call.
-  const noteItem = evidenceStrategyFor(item).useGeminiNote === true;
-  if (kindOf(item) === "NUMERIC" && !noteItem && num != null) {
+  // against their green/red bands — EXCEPT items whose ANSWER is a figures
+  // statement (a ₹ amount, not the ratio the band describes), which are judged
+  // in prose. When the extractor returned a value WITHOUT a clean number (e.g.
+  // "Full attendance", "not overboarded"), we no longer dead-end with a "could
+  // not parse a number" verdict: we fall through to the qualitative judge below,
+  // which reads the value + evidence against the item's descriptions and returns
+  // a real green/red/neutral call.
+  //
+  // This keys off `figuresNote`, NOT `useGeminiNote`: how evidence is RETRIEVED
+  // must not silently decide how it is JUDGED.
+  const figuresItem = evidenceStrategyFor(item).figuresNote === true;
+  if (kindOf(item) === "NUMERIC" && !figuresItem && num != null) {
     const c = classifyNumeric(num, item.greenFlag, item.redFlag);
     return applyGate(item, { flag: c.flag, reason: c.reason }, confirmNumericRed(c.flag, item, analysis));
   }

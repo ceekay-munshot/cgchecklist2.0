@@ -180,6 +180,12 @@ export async function analyzeItem(item: EngineItem, evidence: Evidence): Promise
   if (item.id === "A1-01") {
     return orQualitative(analyzeNumericFromPassages(item, evidence), general);
   }
+  // A1-02 / A1-03 — read the chairman's and MD/CEO's NAMES and compare them,
+  // rather than asking the model whether "the roles are separated" (which it got
+  // flatly wrong on a company whose chairman and MD are different people).
+  if (item.id === "A1-02" || item.id === "A1-03") {
+    return orQualitative(analyzeChairman(item, evidence), general);
+  }
   // A1-06 Overboarding — build a per-director table from the governance report's
   // "directorships in other companies" disclosure (SEBI-mandated).
   if (item.id === "A1-06") {
@@ -492,6 +498,132 @@ async function analyzeDirectors(item: EngineItem, evidence: Evidence): Promise<A
     table,
     citation: citationForPage(evidence, null),
     confidence: maxBoards != null ? "high" : "low",
+    providerUsed: provider,
+  };
+}
+
+// ---- chairman / MD identity (A1-02 separation, A1-03 non-executive chair) ----
+
+interface ChairExtract {
+  found: boolean;
+  chairmanName?: string | null;
+  chairmanExecutive?: boolean | null;
+  chairmanIsPromoter?: boolean | null;
+  mdCeoName?: string | null;
+  evidenceQuote?: string;
+  page?: number | null;
+}
+
+const CHAIR_SCHEMA = {
+  type: "object",
+  properties: {
+    found: { type: "boolean" },
+    chairmanName: { type: ["string", "null"] },
+    chairmanExecutive: { type: ["boolean", "null"] },
+    chairmanIsPromoter: { type: ["boolean", "null"] },
+    mdCeoName: { type: ["string", "null"] },
+    evidenceQuote: { type: "string" },
+    page: { type: ["integer", "null"] },
+  },
+  required: ["found"],
+  additionalProperties: false,
+} as const;
+
+/** Same human? Compare on surname + initial so "Mr K. M. Mistry" ≡ "Keki Mistry". */
+function samePerson(a: string, b: string): boolean {
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/\b(mr|ms|mrs|dr|shri|smt|prof|capt|sri)\.?\s+/g, "")
+      .replace(/[^a-z\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+  const x = norm(a);
+  const y = norm(b);
+  if (!x.length || !y.length) return false;
+  if (x[x.length - 1] !== y[y.length - 1]) return false; // different surname
+  return x[0][0] === y[0][0]; // same surname AND same first initial
+}
+
+/**
+ * A1-02 / A1-03 — who chairs the board, and who runs it.
+ *
+ * Asking a model in prose whether "the roles are separated" produced a flatly
+ * WRONG answer on a company whose chairman and MD are plainly different people:
+ * shown a passage describing only the chairman, it asserted "the roles of
+ * Chairman and MD are not split". A verdict that contradicts the filing is worse
+ * than no verdict.
+ *
+ * So the model is asked only for FACTS it can read off the page — the two names
+ * and whether the chair is executive — and the comparison is done here. The
+ * sentence handed downstream is then built from those facts, not from the
+ * model's opinion, so the deterministic rule can't be misled by phrasing.
+ */
+async function analyzeChairman(item: EngineItem, evidence: Evidence): Promise<Analysis> {
+  const passages = evidence.passages ?? [];
+  if (!passages.length) return NA;
+
+  const prompt =
+    `You are reading the board-composition disclosure of an Indian listed company's ` +
+    `annual report / corporate-governance report.\n` +
+    freshnessBlock(evidence) +
+    `Report ONLY what the excerpts state — do NOT infer:\n` +
+    `  • "chairmanName": the full name of the CHAIRMAN / Chairperson of the Board.\n` +
+    `  • "chairmanExecutive": true if the chairman holds an EXECUTIVE role (Executive ` +
+    `Chairman, Whole-time Director, or is also the MD/CEO); false if non-executive ` +
+    `(including "Part-time Chairman" and "Independent Chairman"); null if not stated.\n` +
+    `  • "chairmanIsPromoter": true if the chairman is a promoter or promoter-group ` +
+    `representative; false if not; null if not stated.\n` +
+    `  • "mdCeoName": the full name of the MANAGING DIRECTOR / CEO.\n` +
+    `If the same person holds both posts, put that SAME name in both fields. Set ` +
+    `"found" false only if neither post is named. Put the supporting line in ` +
+    `"evidenceQuote" and its page in "page".\n\n` +
+    passagesBlock(passages);
+
+  const res = await extract<ChairExtract>("bulkClassify", { prompt, temperature: 0 }, CHAIR_SCHEMA);
+  if (!res) return NA;
+  const { data, provider } = res;
+  const chair = (data.chairmanName ?? "").trim();
+  const md = (data.mdCeoName ?? "").trim();
+  if (!data.found || (!chair && !md)) return NA;
+
+  const roleWord = data.chairmanExecutive === true ? "executive" : data.chairmanExecutive === false ? "non-executive" : "";
+  const promoterWord =
+    data.chairmanIsPromoter === true ? "promoter" : data.chairmanIsPromoter === false ? "non-promoter" : "";
+
+  if (item.id === "A1-03") {
+    // The question is the chairman's EXECUTIVE status, not who the MD is.
+    if (!chair || data.chairmanExecutive == null) return NA;
+    const value = `${roleWord === "executive" ? "Executive" : "Non-executive"} chairman${chair ? ` — ${chair}` : ""}${promoterWord ? ` (${promoterWord})` : ""}`;
+    return {
+      value,
+      rationale:
+        `${chair} chairs the board in a ${roleWord} capacity${promoterWord ? ` and is a ${promoterWord}` : ""}. ` +
+        `A non-executive — ideally independent — chair keeps board oversight structurally separate from the ` +
+        `management it is meant to supervise.`,
+      evidenceQuote: data.evidenceQuote,
+      citation: citationFor(evidence, data.page),
+      confidence: "high",
+      providerUsed: provider,
+    };
+  }
+
+  // A1-02: the separation question, decided by comparing the two NAMES.
+  if (!chair || !md) return NA;
+  const combined = samePerson(chair, md);
+  const value = combined
+    ? `Same person holds both roles — ${chair} is Chairman and MD/CEO`
+    : `Roles split — Chairman ${chair}${promoterWord ? ` (${promoterWord})` : ""}, MD & CEO ${md}`;
+  const rationale = combined
+    ? `${chair} is both Chairman and MD/CEO, so the board is chaired by the executive it is supposed to hold to account — a concentration of power SEBI's separation norm exists to prevent.`
+    : `The Chairman (${chair}) and the MD & CEO (${md}) are different people${roleWord ? `, with the chair serving in a ${roleWord} capacity` : ""}${promoterWord === "non-promoter" ? " and not drawn from the promoter group" : ""}. Separating the two posts keeps board oversight independent of executive management.`;
+
+  return {
+    value,
+    rationale,
+    evidenceQuote: data.evidenceQuote,
+    citation: citationFor(evidence, data.page),
+    confidence: "high",
     providerUsed: provider,
   };
 }
