@@ -1,21 +1,37 @@
 import Link from "next/link";
 import { connection } from "next/server";
 import { listCompanyCards, type CompanyCard } from "@/lib/report";
+import { computeProgress, CHECKLIST_TOTAL } from "@/lib/analyze/progress";
 import SearchLauncher from "@/app/components/SearchLauncher";
+import AutoRefresh from "@/app/components/AutoRefresh";
+
+/** A run that a worker is actively moving through. */
+const IN_FLIGHT = new Set(["QUEUED", "HARVESTING", "HARVESTED", "PROCESSING"]);
+
+/** Coverage below which a finished report is worth marking as thin. */
+const THIN_COVERAGE = { listed: 85, unlisted: 20 };
 
 export default async function Home() {
   await connection();
+  let running: CompanyCard[] = [];
   let listed: CompanyCard[] = [];
   let unlisted: CompanyCard[] = [];
   let dbError = false;
   try {
     const all = await listCompanyCards();
-    // Listed: complete, high-coverage runs (>85 of ~103 answered) — hides
-    // thin/half-filled companies that read as low quality.
-    listed = all.filter((c) => c.ticker && c.status === "DONE" && c.answered > 85);
-    // Unlisted (uploaded documents): partial coverage is expected (market/DB
-    // items are N/A), so use a relaxed bar and a separate section.
-    unlisted = all.filter((c) => !c.ticker && c.status === "DONE" && c.answered > 20);
+    // A company being (re-)analysed used to VANISH from this page — the filter
+    // demanded status DONE, so the moment you pressed Re-analyse the card
+    // disappeared with no indication the work was still happening. Show it
+    // instead, with its live phase. PARTIAL belongs here too: it is paused
+    // mid-run waiting on quota and the resume job will pick it up.
+    running = all.filter((c) => IN_FLIGHT.has(c.status) || c.status === "PARTIAL");
+    const done = all.filter((c) => c.status === "DONE");
+    // Finished reports are LISTED, not filtered out. A coverage bar used to hide
+    // any company under ~85 answered items, which quietly deleted small-cap
+    // reports the analyst had explicitly asked for. Thin coverage is now shown
+    // and labelled — the reader can judge it.
+    listed = done.filter((c) => c.ticker);
+    unlisted = done.filter((c) => !c.ticker);
   } catch {
     dbError = true;
   }
@@ -45,6 +61,28 @@ export default async function Home() {
           </Link>
         </p>
       </section>
+
+      {/* In progress — a run the analyst just started is visible while it works */}
+      {running.length > 0 && (
+        <section className="mt-10">
+          <AutoRefresh />
+          <div className="mb-3 flex items-end justify-between">
+            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-indigo-400 opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-indigo-500" />
+              </span>
+              In progress <span className="text-slate-300">· {running.length}</span>
+            </h2>
+            <span className="text-[11px] text-slate-400">refreshes automatically</span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {running.map((c) => (
+              <RunningTile key={c.runId} c={c} />
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Listed companies */}
       <section className="mt-10">
@@ -110,8 +148,59 @@ function EmptyPanel({ emoji, title, body }: { emoji: string; title: string; body
   );
 }
 
+/**
+ * A company currently being analysed. Clickable — `loadReport` serves a run at
+ * any status, so an analyst can watch results land item by item rather than
+ * being locked out until the whole batch finishes.
+ */
+function RunningTile({ c }: { c: CompanyCard }) {
+  const slug = encodeURIComponent(c.ticker ?? c.runId);
+  const p = computeProgress(c.status, c.answered, CHECKLIST_TOTAL, c.answered);
+  const paused = c.status === "PARTIAL";
+  return (
+    <Link
+      href={`/report/${slug}`}
+      className="rise group flex flex-col gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 shadow-sm transition hover:-translate-y-0.5 hover:border-indigo-300 hover:shadow-lg"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 rounded-md bg-indigo-600 px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wide text-white">
+            {c.ticker ?? "—"}
+          </span>
+          <h3 className="truncate text-sm font-semibold tracking-tight text-slate-800">{c.company}</h3>
+        </div>
+        <span
+          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ring-1 ${
+            paused ? "bg-amber-50 text-amber-600 ring-amber-200" : "bg-indigo-50 text-indigo-600 ring-indigo-200"
+          }`}
+        >
+          {paused ? "paused" : "running"}
+        </span>
+      </div>
+
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-indigo-100">
+        <span style={{ width: `${p.percent}%` }} className="block h-full bg-indigo-500 transition-all" />
+      </div>
+
+      <p className="line-clamp-2 text-[11px] leading-snug text-slate-500">
+        {p.emoji} {p.stage}
+      </p>
+
+      <div className="flex items-center justify-between border-t border-indigo-100 pt-2 text-[10.5px] text-slate-400">
+        <span>{p.percent}%</span>
+        <span className="tabular-nums">
+          {c.answered}/{CHECKLIST_TOTAL} answered
+        </span>
+      </div>
+    </Link>
+  );
+}
+
 function CompanyTile({ c }: { c: CompanyCard }) {
   const slug = encodeURIComponent(c.ticker ?? c.runId);
+  // Thin coverage is SHOWN and labelled rather than hidden — a report the
+  // analyst asked for should never silently disappear from the dashboard.
+  const thin = c.answered <= (c.ticker ? THIN_COVERAGE.listed : THIN_COVERAGE.unlisted);
   const total = Math.max(1, c.green + c.neutral + c.na + c.reds);
   const seg = (n: number) => `${(n / total) * 100}%`;
   return (
@@ -149,7 +238,17 @@ function CompanyTile({ c }: { c: CompanyCard }) {
       {/* footer: last-run date + answered count */}
       <div className="flex items-center justify-between border-t border-slate-100 pt-2 text-[10.5px] text-slate-400">
         <span title={new Date(c.updatedAt).toLocaleString()}>Updated {timeAgo(c.updatedAt)}</span>
-        <span className="tabular-nums">{c.answered}/{c.total}</span>
+        <span className="flex items-center gap-1.5">
+          {thin && (
+            <span
+              title="Fewer items than usual could be answered — read this report with that in mind."
+              className="rounded bg-amber-50 px-1 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-600 ring-1 ring-amber-200"
+            >
+              thin
+            </span>
+          )}
+          <span className="tabular-nums">{c.answered}/{c.total}</span>
+        </span>
       </div>
     </Link>
   );
