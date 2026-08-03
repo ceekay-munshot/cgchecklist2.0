@@ -1,8 +1,10 @@
 import { llm, type LlmRole } from "@/lib/llm";
 // Imported from its own module (not the barrel) so tests that mock "@/lib/llm"
-// see the REAL openai — unconfigured in tests, it filters out and the chain is
-// unchanged; in production it's prepended as the primary.
-import { openai } from "@/lib/llm/openai";
+// see the REAL primary provider — unconfigured in tests, it filters out and the
+// chain is unchanged; in production it's prepended as the primary.
+// primaryProvider() is the LLM_PROVIDER toggle (defaults to openai) — see
+// lib/llm/provider-select.ts.
+import { primaryProvider } from "@/lib/llm/provider-select";
 import { recordProviderUsage } from "@/lib/usage";
 import type { CompleteOpts, ProviderModule } from "@/lib/llm";
 import {
@@ -57,7 +59,7 @@ export interface CallOptions {
  */
 export function providerChain(role: LlmRole, opts: CallOptions = {}): ProviderModule[] {
   const seen = new Set<string>();
-  const primary = opts.excludePrimary ? [] : [openai];
+  const primary = opts.excludePrimary ? [] : [primaryProvider()];
   return [...primary, ...ROLE_CHAINS[role].map((r) => llm[r])].filter((c) => {
     if (!c || seen.has(c.id)) return false;
     seen.add(c.id);

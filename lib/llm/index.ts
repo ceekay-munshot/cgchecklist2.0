@@ -4,11 +4,15 @@ import { groq } from "./groq";
 import { mistral } from "./mistral";
 import { nvidia } from "./nvidia";
 import { openai } from "./openai";
+// Alternate primary, selected via LLM_PROVIDER=claude — see ./provider-select.
+// Registered here only so it shows up on /health; delete this line + the two
+// lines below to remove it (that alone does not affect the OpenAI path).
+import { claudeBedrock } from "./bedrock-claude";
 
 export * from "./types";
 export { completeJSONWith, extractJson, JSON_MAX_RETRIES } from "./json";
 export { createOpenAICompatibleProvider } from "./openai-compatible";
-export { gemini, groq, mistral, nvidia, openai };
+export { gemini, groq, mistral, nvidia, openai, claudeBedrock };
 
 /** Every LLM provider module, keyed by id (used by /health). */
 export const llmProviders: Record<string, ProviderModule> = {
@@ -17,6 +21,7 @@ export const llmProviders: Record<string, ProviderModule> = {
   groq,
   mistral,
   nvidia,
+  "claude-bedrock": claudeBedrock,
 };
 
 /**

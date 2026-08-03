@@ -47,6 +47,11 @@ jobs:
       # providers below stay as a safety-net fallback chain.
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      # Alternate primary (parallel path): set LLM_PROVIDER=claude to switch the
+      # engine's paid primary from OpenAI to Claude via AWS Bedrock. Defaults to
+      # "openai" — untouched unless someone flips this explicitly.
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+      CLAUDE_BEDROCK_API_KEY: ${{ secrets.temp_claude_token }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
