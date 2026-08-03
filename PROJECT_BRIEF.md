@@ -147,7 +147,8 @@ scripts/                 # harvest.ts (npm run harvest), analyze-validate.ts (np
 
 | Provider | Role key | Used for |
 | --- | --- | --- |
-| **OpenAI** (paid) | — (PRIMARY, prepended) | **Primary for every analysis call** — extraction + judgment on a reliable, high-quota key. Not in the role table; `lib/engine/llm.ts` prepends it to every role chain when configured. |
+| **Claude via AWS Bedrock** (paid) | — (PRIMARY, prepended) | **Current primary for every analysis call.** Selected by `LLM_PROVIDER` (default `claude`); key from `BEDROCK_API_KEY`. See "Paid primary" below. |
+| **OpenAI** (paid) | — (PRIMARY when `LLM_PROVIDER=openai`) | The other paid primary — same interface, same prepend slot. Currently OFF because the account has no credit; flip the repo variable `LLM_PROVIDER=openai` to switch back. |
 | **Gemini** | `longContext` | Long-context document / note reading (fallback) |
 | **Groq** | `bulkClassify` | Fast structured extraction (fallback) |
 | **Mistral** | `reasoning` | Qualitative reasoning + tie-breaks (fallback) |
@@ -163,7 +164,29 @@ scripts/                 # harvest.ts (npm run harvest), analyze-validate.ts (np
 > `providerChain(role)` prepends OpenAI, then the four DISTINCT free providers
 > follow, so a blank/failing `OPENAI_API_KEY` transparently reverts to the full
 > Gemini/Groq/Mistral/Nvidia chain. `analyze-run` prints an LLM preflight (ping +
-> a 1-token OpenAI probe) so a bad key/model is loud, not silent NA. Pick by ROLE.
+> a 1-token probe of the SELECTED primary) so a bad key/model is loud, not silent
+> NA. Pick by ROLE.
+
+> **Paid primary — Claude via AWS Bedrock (recorded).** `lib/llm/provider-select.ts`
+> is the single toggle: `LLM_PROVIDER=openai` → OpenAI, anything else (incl. unset)
+> → `lib/llm/bedrock-claude.ts`. Everything above about the prepend slot applies
+> unchanged — only which paid module fills it differs.
+> It speaks the **Bedrock Converse API** with a bearer API key: a plain
+> `{messages, inferenceConfig, system}` body and nothing else. Do **not** add
+> Anthropic-Messages-API-only fields (`output_config`, `anthropic_version`,
+> `max_tokens`) — Converse rejects unknown top-level inputs ("Extra inputs are not
+> permitted") and the whole run dies on item 1. Structured output comes from
+> `lib/llm/json.ts` (extract JSON → ajv validate → 2 retries), exactly as for every
+> other provider; the wire envelope stays boring on purpose.
+> **The model id is probed, not guessed.** Bedrock accounts disagree about which
+> id form they accept, so the client walks candidates — explicit
+> `CLAUDE_BEDROCK_MODEL_ID`, then the region's inference profile
+> (`us.`/`eu.`/`apac.` + base), then the bare `anthropic.…` id — and **locks in**
+> the first one accepted for the rest of the process (one probe per run, not per
+> item). Only 400/403/404 advances to the next candidate; a 401 (bad key) fails
+> immediately instead of repeating the same error three times. `claude-bedrock`
+> also carries a paid-sized `DEFAULT_DAILY_CAPS` entry so the free-tier quota gate
+> can't throttle a paid key into a PARTIAL run.
 
 **Select an LLM by role, not by name**, so the table can change in one place:
 
@@ -248,9 +271,16 @@ Enums: `Flag`, `Exchange`, `RunStatus`, `SourceDocType`, `FetchedVia`,
 
 ## 7. Environment variables (`.env.example`)
 
-`OPENAI_API_KEY` (primary analysis provider), `GEMINI_API_KEY`, `GROQ_API_KEY`,
+`BEDROCK_API_KEY` (**current primary** — Claude via AWS Bedrock),
+`OPENAI_API_KEY` (the other paid primary, used when `LLM_PROVIDER=openai`),
+`GEMINI_API_KEY`, `GROQ_API_KEY`,
 `MISTRAL_API_KEY`, `NVIDIA_API_KEY`, `FIRECRAWL_API_KEY`, `SCRAPEDO_API_KEY`,
 `SCREENER_EMAIL`, `SCREENER_PASSWORD`, `DATABASE_URL`.
+Paid-primary selector: `LLM_PROVIDER` (`claude` = default, `openai` to switch
+back). Optional Bedrock overrides — leave unset unless the key is for another
+region: `CLAUDE_BEDROCK_REGION` (default `us-east-1`), `CLAUDE_BEDROCK_MODEL_ID`
+(otherwise derived from the region and probed). The key env is also read as
+`CLAUDE_BEDROCK_API_KEY` / `AWS_BEARER_TOKEN_BEDROCK`.
 Optional model overrides: `OPENAI_MODEL` (default `gpt-4o`; gpt-5/o-series need a
 factory tweak — they reject `max_tokens`/non-default `temperature`), `GEMINI_MODEL`,
 `GROQ_MODEL`, `MISTRAL_MODEL`, `NVIDIA_MODEL`. Optional cost ceiling:
@@ -548,7 +578,8 @@ path: `A14-01` (leverage D/E, Tier-1), `A3-02` (pledging, Tier-1), `A3-01`
 (promoter-holding trend, Tier-1 series), `A1-01` (board independence — numeric
 from the annual report), `A4-01` (auditor identity — qualitative from the AR),
 `A13-02` (view on the CEO — qualitative; web fallback / "not available").
-**Required secrets:** `DATABASE_URL`, plus the LLM keys `GROQ_API_KEY`,
+**Required secrets:** `DATABASE_URL`, `BEDROCK_API_KEY` (the paid primary), plus
+the free-tier LLM keys `GROQ_API_KEY`,
 `MISTRAL_API_KEY`, `GEMINI_API_KEY` (and optionally `NVIDIA_API_KEY`,
 `FIRECRAWL_API_KEY`, `SCRAPEDO_API_KEY`). It uploads **`analyze-<ticker>`**
 (`results.json` + `summary.md`): per item → value, flag, verdict, evidence quote,
@@ -568,9 +599,13 @@ input (or `--force` / `LLM` env) re-evaluates ALL 106 ignoring prior status (use
 after engine changes). Under an exhausted quota it ends **PARTIAL** and the next
 run continues. Force a low cap to exercise the PARTIAL→resume path by setting
 `LLM_DAILY_CAP` in the job env.
-**Required secrets:** `DATABASE_URL` + the LLM keys (`GROQ_API_KEY`,
+**Required secrets:** `DATABASE_URL`, `BEDROCK_API_KEY` (the paid primary) + the
+free-tier LLM keys (`GROQ_API_KEY`,
 `MISTRAL_API_KEY`, `GEMINI_API_KEY`, optionally `NVIDIA_API_KEY`). It's
 `workflow_dispatch`-only; a daily `cron:` is a one-line add (noted in the file).
+The job log opens with the LLM preflight — `claude-bedrock: green — <model> @
+<region>` and `claude-bedrock completion probe: ok` mean the Bedrock path is
+live; anything else there is the first thing to read when results look thin.
 
 ---
 

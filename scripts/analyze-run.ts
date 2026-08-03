@@ -13,7 +13,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "@/lib/db";
-import { llmProviders, openai } from "@/lib/llm";
+import { llmProviders } from "@/lib/llm";
+import { primaryProvider } from "@/lib/llm/provider-select";
 import { researchers, webResearcher } from "@/lib/scrape";
 import { runAnalysis, drainQueue, isCommitted, type RunOutcome, type RunScope } from "@/lib/orchestrate";
 
@@ -54,15 +55,18 @@ function resolveScope(args: string[]): RunScope | undefined {
 /**
  * Print each configured LLM provider's health before analysing, so a
  * misconfigured key (bad/expired key, no model access, no billing) is LOUD in
- * the job log instead of silently degrading every item to NOT_AVAILABLE. The
- * primary (OpenAI) also gets a 1-token completion probe, which surfaces chat-API
- * errors a /models ping can't (404 no-model-access, 429 insufficient_quota).
- * Best-effort and never fatal.
+ * the job log instead of silently degrading every item to NOT_AVAILABLE.
+ *
+ * The SELECTED primary (OpenAI, or Claude-via-Bedrock when LLM_PROVIDER=claude)
+ * also gets a 1-token completion probe, which surfaces call-time errors a status
+ * ping can't (no model access, insufficient quota, wrong Bedrock model id/region)
+ * — and, on Bedrock, locks in the accepted model id for the rest of the run.
+ * Best-effort and never fatal: a dead primary falls through to the free chain.
  */
 async function preflightProviders(): Promise<void> {
   const configured = Object.values(llmProviders).filter((p) => p.isConfigured());
   if (!configured.length) {
-    console.log("LLM preflight: NO providers configured (set OPENAI_API_KEY / GROQ_API_KEY / …).");
+    console.log("LLM preflight: NO providers configured (set BEDROCK_API_KEY / OPENAI_API_KEY / GROQ_API_KEY / …).");
     return;
   }
   console.log(`LLM preflight (${configured.length} configured):`);
@@ -74,13 +78,18 @@ async function preflightProviders(): Promise<void> {
       console.log(`  ${p.id}: ping threw — ${(e as Error).message}`);
     }
   }
-  if (openai.isConfigured()) {
+
+  const primary = primaryProvider();
+  console.log(`  primary: ${primary.id} (LLM_PROVIDER=${process.env.LLM_PROVIDER?.trim() || "openai"})`);
+  if (primary.isConfigured()) {
     try {
-      await openai.complete({ prompt: "ping", maxTokens: 1, temperature: 0 });
-      console.log("  openai completion probe: ok");
+      await primary.complete({ prompt: "ping", maxTokens: 1, temperature: 0 });
+      console.log(`  ${primary.id} completion probe: ok`);
     } catch (e) {
-      console.log(`  openai completion probe FAILED — ${(e as Error).message}`);
+      console.log(`  ${primary.id} completion probe FAILED — ${(e as Error).message}`);
     }
+  } else {
+    console.log(`  ${primary.id} NOT configured — falling back to the free provider chain.`);
   }
 }
 

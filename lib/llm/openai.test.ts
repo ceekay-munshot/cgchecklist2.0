@@ -3,7 +3,16 @@ import { llmProviders, openai } from "./index";
 import { providerChain } from "@/lib/engine/llm";
 import { capFor, DEFAULT_DAILY_CAPS } from "@/lib/engine/quota";
 
-const LLM_KEYS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY", "NVIDIA_API_KEY"] as const;
+const LLM_KEYS = [
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "NVIDIA_API_KEY",
+  // The primary is now selected by LLM_PROVIDER (default "claude"), so the
+  // OpenAI-primary assertions below must opt in explicitly.
+  "LLM_PROVIDER",
+] as const;
 
 describe("OpenAI provider wiring", () => {
   const prev = Object.fromEntries(LLM_KEYS.map((k) => [k, process.env[k]]));
@@ -34,6 +43,7 @@ describe("OpenAI provider wiring", () => {
 
   it("is the PRIMARY in the chain but keeps ALL free providers as fallback", () => {
     for (const k of LLM_KEYS) process.env[k] = "x"; // configure everything
+    process.env.LLM_PROVIDER = "openai";
     const chain = providerChain("reasoning").map((p) => p.id);
     expect(chain[0]).toBe("openai"); // primary first
     // the chain-collapse bug is fixed: every free provider is still reachable
@@ -42,6 +52,7 @@ describe("OpenAI provider wiring", () => {
 
   it("falls back to the pure free-tier chain when OPENAI_API_KEY is blank", () => {
     for (const k of LLM_KEYS) process.env[k] = "x";
+    process.env.LLM_PROVIDER = "openai";
     process.env.OPENAI_API_KEY = "";
     expect(providerChain("reasoning").map((p) => p.id)).not.toContain("openai");
   });

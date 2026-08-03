@@ -25,6 +25,11 @@ export const DEFAULT_DAILY_CAPS: Record<string, number> = {
   // the way so multiple companies a day aren't throttled. Set a real cost ceiling
   // via OPENAI_DAILY_CAP if you want one.
   openai: 1_000_000,
+  // Claude via Bedrock is the OTHER paid primary and needs the same treatment.
+  // Without an entry here it would inherit FALLBACK_CAP (300/day) and start
+  // DEFERring items mid-run — a 106-item pass makes several calls per item, so a
+  // free-tier-sized cap on a paid key silently turns a good run PARTIAL.
+  "claude-bedrock": 1_000_000,
   groq: 900,
   mistral: 500,
   gemini: 1400,
