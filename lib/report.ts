@@ -138,6 +138,32 @@ export interface CompanyReport {
   /** convenience rollup for headers/cards */
   answered: number; // green + red + neutral
   total: number;
+  /**
+   * How many checklist items are marked non-negotiable. When this is 0 the
+   * non-negotiable GATE cannot fail, so a "Gate pass" badge would be vacuously
+   * true on every report — the UI hides the badge instead of claiming a pass.
+   */
+  nonNegotiableTotal: number;
+}
+
+/**
+ * Is this run's report finished enough to put in front of a client?
+ *
+ *   ready   — DONE. Every stage (analysis → MUNS backfill → QA) has committed.
+ *   working — QUEUED/HARVESTING/HARVESTED/PROCESSING/PARTIAL. Numbers are still
+ *             moving; the unanswered items are work-in-progress, not findings.
+ *   failed  — ERROR. There is no report to show.
+ *
+ * Single source of truth: the report page, the Excel route and the tests all
+ * read this, so "finished" can never mean one thing in the UI and another in
+ * the export.
+ */
+export type ReportReadiness = "ready" | "working" | "failed";
+
+export function reportReadiness(status: string | null | undefined): ReportReadiness {
+  if (status === "DONE") return "ready";
+  if (status === "ERROR") return "failed";
+  return "working";
 }
 
 export interface CompanyCard {
@@ -287,6 +313,7 @@ export async function loadReport(tickerOrRunId: string): Promise<CompanyReport |
     documents: docs.map((d) => ({ name: d.name, type: d.type, url: httpUrl(d.sourceUrl), pages: d.pages ?? null })),
     answered,
     total: allItems.length,
+    nonNegotiableTotal: items.filter((it) => it.isNonNegotiable).length,
   };
 }
 

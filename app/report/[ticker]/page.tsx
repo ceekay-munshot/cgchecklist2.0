@@ -1,11 +1,19 @@
 import Link from "next/link";
 import { connection } from "next/server";
-import { loadReport, type CompanyReport } from "@/lib/report";
+import { loadReport, reportReadiness, type CompanyReport } from "@/lib/report";
 import { ReportView } from "./ReportView";
+import { ReportPending } from "./ReportPending";
 
-export default async function ReportPage({ params }: { params: Promise<{ ticker: string }> }) {
+export default async function ReportPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ ticker: string }>;
+  searchParams: Promise<{ draft?: string }>;
+}) {
   await connection();
-  const { ticker } = await params;
+  const [{ ticker }, sp] = await Promise.all([params, searchParams]);
+  const draft = sp.draft === "1";
   let report: CompanyReport | null = null;
   let dbError = false;
   try {
@@ -36,5 +44,14 @@ export default async function ReportPage({ params }: { params: Promise<{ ticker:
     );
   }
 
-  return <ReportView report={report} />;
+  // A run that is still working has no shareable report yet — show progress
+  // instead, so an unfinished pass can never be mistaken for findings. `?draft=1`
+  // is the deliberate internal override.
+  const readiness = reportReadiness(report.status);
+  if (readiness === "working" && !draft) {
+    const slug = encodeURIComponent(report.ticker ?? report.runId);
+    return <ReportPending report={report} draftHref={`/report/${slug}?draft=1`} />;
+  }
+
+  return <ReportView report={report} draft={readiness !== "ready"} />;
 }

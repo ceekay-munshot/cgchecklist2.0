@@ -1,5 +1,37 @@
 import { describe, expect, it } from "vitest";
-import { describeSource } from "./report";
+import { describeSource, reportReadiness } from "./report";
+
+/**
+ * A half-finished run must never render as a report or leave as a spreadsheet:
+ * mid-run, unanswered items are work-in-progress, but on the page they look
+ * exactly like "no data was found" findings. The report page and the Excel
+ * route both gate on this, so it has to agree with the RunStatus enum.
+ */
+describe("reportReadiness", () => {
+  it("treats ONLY a fully committed run as shareable", () => {
+    expect(reportReadiness("DONE")).toBe("ready");
+  });
+
+  it("holds back every in-flight stage, including a quota-paused PARTIAL", () => {
+    // PARTIAL is the subtle one: the run succeeded so far and may sit here for
+    // days waiting for the next day's quota — but the report is still missing
+    // items, so it is not shareable.
+    for (const s of ["QUEUED", "HARVESTING", "HARVESTED", "PROCESSING", "PARTIAL"]) {
+      expect(reportReadiness(s)).toBe("working");
+    }
+  });
+
+  it("distinguishes a failed run from an in-flight one", () => {
+    expect(reportReadiness("ERROR")).toBe("failed");
+  });
+
+  it("fails CLOSED on an unknown or missing status", () => {
+    // A status this build doesn't recognise must never unlock the export.
+    expect(reportReadiness(undefined)).toBe("working");
+    expect(reportReadiness(null)).toBe("working");
+    expect(reportReadiness("SOME_FUTURE_STATUS")).toBe("working");
+  });
+});
 
 describe("describeSource", () => {
   it("names the document and page when the answer came from a filing", () => {

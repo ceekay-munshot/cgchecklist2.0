@@ -18,7 +18,7 @@ function effective(it: ReportItem): FlagName {
   return (it.flag ?? it.staleFlag ?? "NOT_AVAILABLE") as FlagName;
 }
 
-export function ReportView({ report }: { report: CompanyReport }) {
+export function ReportView({ report, draft = false }: { report: CompanyReport; draft?: boolean }) {
   const [filter, setFilter] = useState<FilterKey>("ALL");
   const [query, setQuery] = useState("");
   const slug = encodeURIComponent(report.ticker ?? report.runId);
@@ -38,7 +38,12 @@ export function ReportView({ report }: { report: CompanyReport }) {
   );
 
   const totals = report.summary?.totals ?? { green: 0, red: 0, neutral: 0, na: 0 };
-  const gatePass = report.summary?.nonNegotiable?.gatePass ?? null;
+  // The gate only means something when at least one item is marked
+  // non-negotiable. With none defined it can never fail, so a "Gate pass" badge
+  // would be vacuously true on EVERY report (including an empty one) — a claim
+  // a reader would take at face value. Show nothing rather than nothing-dressed
+  // -up-as-a-pass.
+  const gatePass = report.nonNegotiableTotal > 0 ? (report.summary?.nonNegotiable?.gatePass ?? null) : null;
 
   // Defer the query so typing/clicking stays responsive — React can keep the
   // input snappy and re-filter the 106 rows in the background.
@@ -91,6 +96,23 @@ export function ReportView({ report }: { report: CompanyReport }) {
         ← All reports
       </Link>
 
+      {/* Only reachable via ?draft=1 — the plain URL shows ReportPending instead.
+          Loud and unmissable so a screenshot of this page can never be mistaken
+          for the finished article. */}
+      {draft && (
+        <div className="rise mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-2xl border-2 border-amber-300 bg-amber-50 px-5 py-3.5">
+          <span className="rounded-md bg-amber-400 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-amber-950">
+            Draft
+          </span>
+          <span className="text-sm font-semibold text-amber-900">
+            Unfinished run — {report.answered} of {report.total} items answered.
+          </span>
+          <span className="text-sm text-amber-800">
+            Blanks below are still being worked on, not findings. Do not share this view or export.
+          </span>
+        </div>
+      )}
+
       {/* Header */}
       <header className="rise mt-3 overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
         <div className="bg-gradient-to-br from-indigo-600 via-violet-600 to-fuchsia-600 px-7 py-7 text-white">
@@ -110,12 +132,23 @@ export function ReportView({ report }: { report: CompanyReport }) {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <a
-                href={`/api/report/${slug}/excel`}
-                className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-2 text-sm font-semibold text-emerald-700 shadow-sm transition hover:bg-emerald-50"
-              >
-                <span>📊</span> Export to Excel
-              </a>
+              {draft ? (
+                // Mirrors the 409 the export route returns for an unfinished run
+                // — the button can't offer what the API would refuse.
+                <span
+                  title="The Excel export unlocks when this run finishes."
+                  className="inline-flex cursor-not-allowed items-center gap-2 rounded-xl bg-white/20 px-4 py-2 text-sm font-semibold text-white/60 ring-1 ring-white/20"
+                >
+                  <span>📊</span> Export locked — run unfinished
+                </span>
+              ) : (
+                <a
+                  href={`/api/report/${slug}/excel`}
+                  className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-2 text-sm font-semibold text-emerald-700 shadow-sm transition hover:bg-emerald-50"
+                >
+                  <span>📊</span> Export to Excel
+                </a>
+              )}
               <button
                 onClick={() =>
                   report.ticker
