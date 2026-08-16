@@ -78,6 +78,24 @@ describe("loadReport — which run the reader is served", () => {
     expect(asMock(prisma.itemResult.findMany).mock.calls[0][0]).toMatchObject({ where: { runId: "r1" } });
   });
 
+  it("does NOT present a PARTIAL run as a finished report, even with items answered", async () => {
+    // The exact MPS Limited complaint: a run mid-pipeline had 64/103 answered and
+    // the page rendered it as a report. loadReport must report status=PARTIAL (so
+    // the page shows progress, not the report) and expose it as the live run.
+    asMock(prisma.analysisRun.findMany).mockResolvedValue([
+      run({ id: "r1", status: "PARTIAL", createdAt: minsAgo(20), lastProcessedAt: minsAgo(1), itemsTotal: 103 }),
+    ]);
+    asMock(prisma.itemResult.groupBy).mockResolvedValue([
+      { runId: "r1", flag: "GREEN", _count: { _all: 39 } },
+      { runId: "r1", flag: "NEUTRAL", _count: { _all: 15 } },
+      { runId: "r1", flag: "RED", _count: { _all: 10 } },
+      { runId: "r1", flag: "NOT_AVAILABLE", _count: { _all: 20 } },
+    ]);
+    const report = await loadReport("MPSLTD", NOW);
+    expect(report?.status).toBe("PARTIAL"); // page gates ReportView on status === "DONE"
+    expect(report?.live).toMatchObject({ runId: "r1", status: "PARTIAL", answered: 64 });
+  });
+
   it("reports a first-ever run that has committed nothing as empty + live", async () => {
     asMock(prisma.analysisRun.findMany).mockResolvedValue([
       run({ id: "r1", status: "QUEUED", createdAt: minsAgo(2), lastProcessedAt: null, itemsTotal: 0 }),

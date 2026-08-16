@@ -150,12 +150,16 @@ export function computeProgress(
         done: false,
       };
     case "PARTIAL":
+      // NOT ready: a paused run is incomplete, and its half-filled rows must not
+      // be shown as a finished report. `done: true` stops the launcher modal from
+      // polling for hours; the report page keeps a slow poll and opens the report
+      // by itself once the hourly resume drives it to DONE.
       return {
         phase: "partial",
         percent: Math.max(15, proc),
-        stage: `Paused at ${ans}/${t} answered — will resume on the next run`,
+        stage: `Paused at ${ans}/${t} answered — resuming automatically to finish`,
         emoji: "⏸️",
-        ready: doneItems > 0,
+        ready: false,
         done: true,
       };
     case "DONE":

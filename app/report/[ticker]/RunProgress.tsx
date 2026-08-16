@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { RunProgressPanel, useAnalyzeRun, type StatusResponse } from "@/app/components/AnalyzeRun";
 
@@ -18,7 +18,10 @@ import { RunProgressPanel, useAnalyzeRun, type StatusResponse } from "@/app/comp
  *                    say so plainly and offer to start it.
  */
 
+/** Cadence while a worker is actively moving the run along. */
 const POLL_MS = 2500;
+/** Gentler cadence while a run is PAUSED (the hourly resume job finishes it). */
+const PARTIAL_POLL_MS = 20_000;
 
 export function RunProgress({
   slug,
@@ -39,48 +42,51 @@ export function RunProgress({
 }) {
   const router = useRouter();
   const [progress, setProgress] = useState<StatusResponse>(initial);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openedRef = useRef(false);
-
-  const stop = useCallback(() => {
-    if (timer.current) {
-      clearInterval(timer.current);
-      timer.current = null;
-    }
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const schedule = (ms: number) => {
+      if (!cancelled) timer.current = setTimeout(tick, ms);
+    };
     const tick = async () => {
+      let next = POLL_MS;
       try {
         const res = await fetch(
           `/api/analyze/${encodeURIComponent(slug)}/status?runId=${encodeURIComponent(runId)}`,
           { cache: "no-store" },
         );
-        if (!res.ok || cancelled) return;
-        const data: StatusResponse = await res.json();
-        setProgress(data);
-        // Results have landed — re-render the page, which now has a report to
-        // serve. Guarded so a server render that still disagrees can't put us in
-        // a refresh loop.
-        if (data.ready && !openedRef.current) {
-          openedRef.current = true;
-          stop();
-          router.refresh();
-        } else if (data.done) {
-          stop();
+        if (res.ok && !cancelled) {
+          const data: StatusResponse = await res.json();
+          setProgress(data);
+          // DONE → the page now has a real report to serve; re-render into it.
+          // Guarded so a server render that still disagrees can't refresh-loop.
+          if (data.ready) {
+            if (!openedRef.current) {
+              openedRef.current = true;
+              router.refresh();
+            }
+            return; // stop polling — the report is opening
+          }
+          // A dead/abandoned run won't recover on its own → stop and let the
+          // render below switch to the retry screen.
+          if (data.phase === "error" || data.phase === "stalled") return;
+          // A PAUSED run IS still going to finish — the hourly resume job owns it —
+          // so keep checking, just gently, until it flips to DONE and opens itself.
+          next = data.phase === "partial" ? PARTIAL_POLL_MS : POLL_MS;
         }
       } catch {
         /* transient — keep polling */
       }
+      schedule(next);
     };
-    timer.current = setInterval(tick, POLL_MS);
     tick();
     return () => {
       cancelled = true;
-      stop();
+      if (timer.current) clearTimeout(timer.current);
     };
-  }, [slug, runId, router, stop]);
+  }, [slug, runId, router]);
 
   const failed = progress.phase === "error" || progress.phase === "stalled";
   if (failed) return <RunNotReady company={company} ticker={ticker} runId={runId} reason={progress.stage} />;

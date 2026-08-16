@@ -19,6 +19,44 @@ const CF_DATABASE_ID = process.env.CLOUDFLARE_DATABASE_ID || "a29b643f-0b80-44af
 
 const LOG: ("error" | "warn")[] = process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"];
 
+// The D1 HTTP API (used from Node — Actions/scripts) intermittently answers a
+// single request with a timeout or "internal error". Left alone, one blip throws
+// out of whatever query hit it and can fail an entire analysis / backfill step.
+// A D1 statement that times out is rolled back, so RE-RUNNING it is safe — we
+// retry transient failures a few times with backoff. Only wired onto the HTTP
+// client below; the Worker's in-datacentre D1 BINDING doesn't have this problem.
+const TRANSIENT_D1 =
+  /timed out|timeout|fetch failed|network|socket|ECONNRESET|ETIMEDOUT|EAI_AGAIN|\b(?:429|500|502|503|504)\b|too many requests|internal error/i;
+
+async function withD1Retry<T>(op: () => Promise<T>, attempts = 4): Promise<T> {
+  let lastError: unknown;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await op();
+    } catch (error) {
+      lastError = error;
+      const message = (error as Error)?.message ?? String(error);
+      if (i === attempts || !TRANSIENT_D1.test(message)) throw error;
+      await new Promise((r) => setTimeout(r, 300 * 2 ** (i - 1))); // 0.3s, 0.6s, 1.2s
+    }
+  }
+  throw lastError;
+}
+
+/** Retry transient D1 failures on every model query (Node/HTTP path only). */
+function withRetryExtension(client: PrismaClient): PrismaClient {
+  return client.$extends({
+    name: "d1-transient-retry",
+    query: {
+      $allModels: {
+        $allOperations({ args, query }) {
+          return withD1Retry(() => query(args));
+        },
+      },
+    },
+  }) as unknown as PrismaClient;
+}
+
 // The Worker's env (bindings + vars + secrets) from OpenNext's request-scoped
 // Cloudflare context. Returns undefined in plain Node (the symbol is absent), and
 // also at module-load on the Worker (the context is only set during a request) —
@@ -47,7 +85,8 @@ function createClient(): PrismaClient {
     CLOUDFLARE_DATABASE_ID: cf?.CLOUDFLARE_DATABASE_ID || CF_DATABASE_ID,
     CLOUDFLARE_D1_TOKEN: token,
   });
-  return new PrismaClient({ adapter, log: LOG });
+  // Retry transient HTTP-API blips so one timeout can't fail an analysis step.
+  return withRetryExtension(new PrismaClient({ adapter, log: LOG }));
 }
 
 // Lazy singleton: the real client is created on first property access. On a Worker

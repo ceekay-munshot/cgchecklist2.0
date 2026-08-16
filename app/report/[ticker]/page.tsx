@@ -39,11 +39,16 @@ export default async function ReportPage({ params }: { params: Promise<{ ticker:
     );
   }
 
-  // The run has committed nothing yet, so the report shell would render ~100
-  // blank rows — indistinguishable from "we analysed it and found nothing".
-  // Show what is actually true instead: live progress while a worker is on it,
-  // or a plain "this didn't finish" with a retry when nothing is running.
-  if (report.committed === 0) {
+  // THE REPORT IS SHOWN ONLY WHEN THE RUN IS FULLY DONE. A run that is still
+  // harvesting / analysing / backfilling (PROCESSING) or paused (PARTIAL) is NOT
+  // a finished report — showing its half-filled rows makes a client think the
+  // work is done and came back thin. While it's still running we show a live
+  // progress screen that opens the report by itself the moment it completes.
+  //
+  // (A finished DONE report that has a NEWER re-analysis running behind it still
+  // renders here — `report.live` drives its "updating" badge — because the shown
+  // report is itself complete.)
+  if (report.status !== "DONE") {
     const live = report.live;
     if (!live) {
       return <RunNotReady company={report.company} ticker={report.ticker} runId={report.runId} />;

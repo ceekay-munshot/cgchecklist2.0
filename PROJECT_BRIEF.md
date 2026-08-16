@@ -524,6 +524,22 @@ clicking it opened a report of ~100 blank rows. Three fixes:
   (`app/report/[ticker]/RunProgress.tsx` — the launcher's bar/phases/documents
   panel, polling `/api/analyze/<ticker>/status`, opening the report by itself)
   or, when nothing is running, a plain "this didn't finish" with a retry.
+- **The report is shown ONLY when the run is DONE.** A run mid-pipeline —
+  PROCESSING (analyse) or between analyse and the MUNS backfill / QA finalize, or
+  PARTIAL (paused for quota) — is NOT a finished report: rendering its half-filled
+  rows made a client think the work came back thin (MPSLTD showed 64/103 while its
+  worker was still filling blanks). `analyze-run` already keeps a completed run
+  `PROCESSING` until MUNS+QA finish (`QA_REVIEW`), and `qa-review` is the sole
+  finalizer to DONE; the report page now honours that — `loadReport` shows the
+  newest **DONE** run and reports any still-running run as `live`, so a non-DONE
+  company gets the progress screen (which auto-opens the report on DONE), a
+  PARTIAL run polls gently until the hourly resume finishes it, and only DONE
+  renders `ReportView`. `computeProgress` marks PARTIAL `ready:false`.
+- **Transient D1 blips no longer surface at all.** `lib/db.ts` wraps the Node/HTTP
+  Prisma client in a `$extends` retry (transient timeouts / "internal error" →
+  up to 4 attempts, backoff) — the same class of Cloudflare-D1 flakiness that
+  broke the seed, now covered for every analysis/backfill write. The Worker's
+  in-datacentre D1 binding is left untouched.
 
 **Later phases:** `lib/export` (xlsx/pdf/pptx); a **daily schedule** for
 `analyze-run` (drain the queue under quota). (`lib/ingest` is now largely

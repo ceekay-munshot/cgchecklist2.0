@@ -257,22 +257,28 @@ export async function loadReport(tickerOrRunId: string, now: Date = new Date()):
   const run =
     // An explicitly requested runId is honoured as-is…
     requestedRun ??
-    // …otherwise: the newest finished run, else the newest run that has any
-    // results at all, else the newest run (nothing to show either way).
+    // …otherwise the newest FINISHED run — a complete report. A run that hasn't
+    // reached DONE is never shown as a report (the caller renders its progress
+    // instead), so there's no reason to prefer an unfinished run over the latest.
     companyRuns.find((r) => r.status === "DONE") ??
-    companyRuns.find((r) => (committedByRun.get(r.id) ?? 0) > 0) ??
     latest;
 
-  const lastActivity = latest.lastProcessedAt ?? latest.createdAt;
+  // The run whose progress the page should track: the displayed run while it is
+  // still being worked on, or — when a finished report is displayed — a newer
+  // re-analysis running behind it (so the finished report shows an "updating"
+  // badge and refreshes itself when the re-run lands).
+  const workingRun = run.status === "DONE" ? latest : run;
+  const lastActivity = workingRun.lastProcessedAt ?? workingRun.createdAt;
   const working =
-    latest.status === "PARTIAL" || (isInFlight(latest.status) && !isStalled(latest.status, lastActivity, now));
+    workingRun.status === "PARTIAL" ||
+    (isInFlight(workingRun.status) && !isStalled(workingRun.status, lastActivity, now));
   const live: LiveRun | null = working
     ? {
-        runId: latest.id,
-        status: latest.status,
-        answered: answeredByRun.get(latest.id) ?? 0,
-        doneItems: committedByRun.get(latest.id) ?? 0,
-        total: latest.itemsTotal > 0 ? latest.itemsTotal : CHECKLIST_TOTAL,
+        runId: workingRun.id,
+        status: workingRun.status,
+        answered: answeredByRun.get(workingRun.id) ?? 0,
+        doneItems: committedByRun.get(workingRun.id) ?? 0,
+        total: workingRun.itemsTotal > 0 ? workingRun.itemsTotal : CHECKLIST_TOTAL,
         updatedAt: lastActivity.toISOString(),
       }
     : null;

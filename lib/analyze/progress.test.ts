@@ -74,10 +74,14 @@ describe("computeProgress", () => {
     expect(p.percent).toBeLessThan(99);
   });
 
-  it("DONE is ready+done; PARTIAL is viewable only with committed items", () => {
+  it("only DONE is ready — a paused (PARTIAL) run is never shown as a report", () => {
+    // The report opens ONLY on DONE. PARTIAL is incomplete: it must not be `ready`
+    // (that used to leak a half-filled report to the client mid-run), but it stays
+    // `done` so the launcher modal stops its tight poll while resume finishes it.
     expect(computeProgress("DONE", 106, 106)).toMatchObject({ ready: true, done: true });
-    expect(computeProgress("PARTIAL", 0, 106).ready).toBe(false);
-    expect(computeProgress("PARTIAL", 40, 106)).toMatchObject({ ready: true, done: true });
+    expect(computeProgress("PARTIAL", 0, 106)).toMatchObject({ ready: false, done: true });
+    expect(computeProgress("PARTIAL", 40, 106)).toMatchObject({ ready: false, done: true });
+    expect(computeProgress("PROCESSING", 40, 106)).toMatchObject({ ready: false, done: false });
     expect(computeProgress("ERROR", 0, 106)).toMatchObject({ ready: false, done: true });
   });
 });
