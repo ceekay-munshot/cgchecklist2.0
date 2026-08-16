@@ -1,6 +1,6 @@
 import { connection } from "next/server";
 import { prisma } from "@/lib/db";
-import { computeProgress } from "@/lib/analyze/progress";
+import { computeProgress, isStalled } from "@/lib/analyze/progress";
 
 /**
  * Poll an on-demand run's live progress for the loading screen.
@@ -42,10 +42,15 @@ export async function GET(req: Request, ctx: { params: Promise<{ ticker: string 
     }),
   ]);
 
-  const progress = computeProgress(run.status, doneItems, checklistTotal, answered);
+  // A run whose worker died keeps its in-flight status forever. Report that as a
+  // terminal phase so the poller stops waiting on a job that is never coming
+  // back, and the reader is offered a retry instead of an eternal spinner.
+  const stalled = isStalled(run.status, run.lastProcessedAt ?? run.createdAt, new Date());
+  const progress = computeProgress(run.status, doneItems, checklistTotal, answered, { stalled });
   return Response.json({
     ...progress,
     runStatus: run.status,
+    stalled,
     runId: run.id,
     ticker: run.company?.ticker ?? null,
     doneItems,

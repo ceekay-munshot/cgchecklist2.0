@@ -1,15 +1,18 @@
 import Link from "next/link";
 import { connection } from "next/server";
 import { loadReport, type CompanyReport } from "@/lib/report";
+import { computeProgress } from "@/lib/analyze/progress";
 import { ReportView } from "./ReportView";
+import { RunNotReady, RunProgress } from "./RunProgress";
 
 export default async function ReportPage({ params }: { params: Promise<{ ticker: string }> }) {
   await connection();
   const { ticker } = await params;
+  const slug = decodeURIComponent(ticker);
   let report: CompanyReport | null = null;
   let dbError = false;
   try {
-    report = await loadReport(decodeURIComponent(ticker));
+    report = await loadReport(slug);
   } catch {
     dbError = true;
   }
@@ -24,7 +27,7 @@ export default async function ReportPage({ params }: { params: Promise<{ ticker:
         <p className="mt-2 text-slate-500">
           {dbError
             ? "Couldn't reach the database — check the Cloudflare D1 connection (CLOUDFLARE_API_TOKEN)."
-            : `No analysed run exists for “${decodeURIComponent(ticker)}” yet.`}
+            : `No analysed run exists for “${slug}” yet.`}
         </p>
         <Link
           href="/"
@@ -33,6 +36,28 @@ export default async function ReportPage({ params }: { params: Promise<{ ticker:
           ← Back to reports
         </Link>
       </div>
+    );
+  }
+
+  // The run has committed nothing yet, so the report shell would render ~100
+  // blank rows — indistinguishable from "we analysed it and found nothing".
+  // Show what is actually true instead: live progress while a worker is on it,
+  // or a plain "this didn't finish" with a retry when nothing is running.
+  if (report.committed === 0) {
+    const live = report.live;
+    if (!live) {
+      return <RunNotReady company={report.company} ticker={report.ticker} runId={report.runId} />;
+    }
+    const initial = computeProgress(live.status, live.doneItems, live.total, live.answered);
+    return (
+      <RunProgress
+        slug={slug}
+        runId={live.runId}
+        company={report.company}
+        ticker={report.ticker}
+        startedAt={Date.parse(report.createdAt)}
+        initial={{ ...initial, documents: [] }}
+      />
     );
   }
 

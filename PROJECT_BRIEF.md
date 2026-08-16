@@ -494,6 +494,37 @@ MATERIAL, correctly-read problem. New pure, unit-tested module
   deterministically. (lastError couldn't be read from Neon in the sandbox; this is
   the correct production behaviour regardless of the specific hiccup.)
 
+**Done (Phase 9 — an honest dashboard + resilient D1):** an MPS Limited run
+(`analyze-company`, 16 Aug) failed at the *"apply D1 schema & seed"* step — the
+Cloudflare D1 HTTP API timed out on one of the seed's ~120 upserts. Everything
+after it (harvest, analyse, MUNS, report) was skipped, so the run row the web app
+had created stayed **QUEUED forever**: the hourly resume job only picks up runs
+that already have harvested data (`HARVESTED|PARTIAL|PROCESSING`), so nothing
+ever moved it. It sat on the dashboard as a permanently "running" card, and
+clicking it opened a report of ~100 blank rows. Three fixes:
+- **D1 flakiness no longer fails a job.** `prisma/seed.mts` retries a transient
+  D1 error per write (4 attempts, exponential backoff), and every workflow's
+  schema+seed block is retried 3× (the same day, `analyze-resume` died on a
+  wrangler `internal error` — same class of blip).
+- **A dead job leaves an honest status.** `analyze-company` gained an
+  `if: failure()` step (`npm run mark-run-failed -- <TICKER>`) that closes the run
+  out: **PARTIAL** when items were already committed (the hourly resume job then
+  finishes it), **ERROR** when nothing was. `qa-review`'s `always()`
+  finalisation now also refuses to stamp DONE on a run with < 20 committed items
+  — an interrupted analysis is left PARTIAL instead of published as an empty
+  "finished" report.
+- **The UI never shows a run nobody is working on.** `isStalled` (pure, tested)
+  treats an in-flight run with no activity for 90 min — the worker's own job
+  timeout — as abandoned; PARTIAL is exempt (paused for quota by design).
+  `listCompanyCards` shows each company's latest **FINISHED** run (so starting a
+  re-analysis no longer blanks the existing card — it just gets an "updating"
+  badge) and drops companies whose only run was abandoned. `loadReport` likewise
+  serves the newest run that HAS results, and reports the in-flight one as `live`.
+  A company with nothing committed renders the **live progress screen**
+  (`app/report/[ticker]/RunProgress.tsx` — the launcher's bar/phases/documents
+  panel, polling `/api/analyze/<ticker>/status`, opening the report by itself)
+  or, when nothing is running, a plain "this didn't finish" with a retry.
+
 **Later phases:** `lib/export` (xlsx/pdf/pptx); a **daily schedule** for
 `analyze-run` (drain the queue under quota). (`lib/ingest` is now largely
 covered by `lib/harvest`.)

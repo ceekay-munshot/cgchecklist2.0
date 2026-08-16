@@ -93,8 +93,19 @@ jobs:
       - name: Prisma generate, apply D1 schema & seed
         run: |
           npx prisma generate
-          npx --yes wrangler@latest d1 execute cg-checklist20 --remote --file=./migrations/0001_init.sql --yes
-          npm run db:seed
+          # Both commands are idempotent, so the block is RETRIED: Cloudflare D1
+          # intermittently answers a request with "internal error" / a timeout, and
+          # a single blip here used to fail the whole job.
+          for attempt in 1 2 3; do
+            if npx --yes wrangler@latest d1 execute cg-checklist20 --remote --file=./migrations/0001_init.sql --yes \
+               && npm run db:seed; then
+              exit 0
+            fi
+            echo "::warning::D1 schema/seed attempt ${attempt} failed — retrying in $((attempt * 15))s"
+            sleep $((attempt * 15))
+          done
+          echo "::error::D1 schema/seed failed after 3 attempts — Cloudflare D1 is unreachable or the token is invalid."
+          exit 1
 
       # Inputs are passed via env (not interpolated) to avoid shell injection.
       # SCOPE_SECTION / SCOPE_ITEM (blank on a full run) narrow the pass to a

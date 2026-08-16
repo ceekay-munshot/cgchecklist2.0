@@ -11,6 +11,14 @@
 import { prisma } from "@/lib/db";
 import { reviewRun } from "@/lib/engine/review";
 
+/**
+ * A run may only be declared DONE once a real pass has been committed. Below
+ * this, the analysis clearly didn't complete (the base pass commits EVERY item,
+ * even as a blank), so the run stays PARTIAL for the resume job rather than
+ * surfacing as a finished — but empty — report.
+ */
+const MIN_COMMITTED_FOR_DONE = 20;
+
 async function resolveRunId(arg: string): Promise<string | null> {
   const byId = await prisma.analysisRun.findUnique({ where: { id: arg } });
   if (byId) return byId.id;
@@ -50,8 +58,21 @@ async function main() {
     // the resume cron owns those.
     const run = await prisma.analysisRun.findUnique({ where: { id: runId }, select: { status: true } });
     if (run?.status === "PROCESSING") {
-      await prisma.analysisRun.update({ where: { id: runId }, data: { status: "DONE" } }).catch(() => {});
-      console.log("Run finalized: DONE.");
+      // ...but only when there is actually a report to open. This step runs with
+      // `if: always()`, so it also fires when the analysis died part-way; marking
+      // an empty/barely-started run DONE would publish a blank report to the
+      // dashboard as if it were finished. PARTIAL is the honest status there, and
+      // the hourly resume job then drives it to completion.
+      const committed = await prisma.itemResult.count({
+        where: { runId, status: { in: ["DONE", "NEEDS_REVIEW"] } },
+      });
+      const status = committed >= MIN_COMMITTED_FOR_DONE ? "DONE" : "PARTIAL";
+      await prisma.analysisRun.update({ where: { id: runId }, data: { status } }).catch(() => {});
+      console.log(
+        status === "DONE"
+          ? "Run finalized: DONE."
+          : `Run left PARTIAL: only ${committed} item(s) committed — the analysis did not finish; the resume job will continue it.`,
+      );
     }
   }
 }

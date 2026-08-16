@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { isCommitted, summarize } from "@/lib/orchestrate";
 import type { RunSummary } from "@/lib/orchestrate";
+import { CHECKLIST_TOTAL, isInFlight, isStalled } from "@/lib/analyze/progress";
 import { parseTable, type DataTable } from "@/lib/engine/types";
 import { isListedOnlyItem, LISTED_ONLY_NA_VERDICT } from "@/lib/engine/applicability";
 
@@ -138,6 +139,31 @@ export interface CompanyReport {
   /** convenience rollup for headers/cards */
   answered: number; // green + red + neutral
   total: number;
+  /**
+   * Items this run has actually committed (incl. blanks). Zero means there is
+   * literally nothing to render — the page shows live progress or a retry rather
+   * than a full-length report of empty rows.
+   */
+  committed: number;
+  /**
+   * A newer (or this same) run still being worked on. Present while an analysis
+   * or re-analysis is in flight; null once nothing is running. The page shows a
+   * live progress bar off this rather than serving an empty report.
+   */
+  live: LiveRun | null;
+}
+
+/** A run that is genuinely still being worked on (drives the live tile / bar). */
+export interface LiveRun {
+  runId: string;
+  status: string;
+  /** Items with a real green/red/neutral verdict so far. */
+  answered: number;
+  /** Items committed so far (incl. blanks) — the bulk of the progress bar. */
+  doneItems: number;
+  total: number;
+  /** Last recorded activity — `lastProcessedAt`, else when the run was created. */
+  updatedAt: string;
 }
 
 export interface CompanyCard {
@@ -145,6 +171,10 @@ export interface CompanyCard {
   company: string;
   exchange: string | null;
   sector: string | null;
+  /**
+   * The run this card's numbers come from — the company's latest FINISHED run
+   * when it has one, so starting a re-analysis never blanks an existing report.
+   */
   runId: string;
   status: string;
   answered: number;
@@ -155,6 +185,12 @@ export interface CompanyCard {
   na: number;
   gatePass: boolean | null;
   updatedAt: string;
+  /**
+   * The company's newest run while a worker is still on it. For a first-ever
+   * analysis this IS the card's run (`status` is not DONE); for a re-analysis it
+   * is a second, newer run sitting alongside the finished report above.
+   */
+  live: LiveRun | null;
 }
 
 const NA = "NOT_AVAILABLE";
@@ -171,25 +207,75 @@ function countItems(items: ReportItem[]): ReportSection["counts"] {
   return c;
 }
 
-/** Load the latest run for a ticker (or a runId) into a presentation-ready report. */
-export async function loadReport(tickerOrRunId: string): Promise<CompanyReport | null> {
-  let run = await prisma.analysisRun.findUnique({
+/**
+ * Load a company's report (by ticker, or a specific runId) presentation-ready.
+ *
+ * Which run gets shown matters: taking "the latest run" blindly means the moment
+ * a re-analysis starts, the reader opening that company is served the new, still
+ * EMPTY run instead of the report that is sitting right there. So the newest run
+ * with something in it wins, and the still-working run is reported separately as
+ * `live` so the page can show progress alongside (or instead of) the report.
+ */
+export async function loadReport(tickerOrRunId: string, now: Date = new Date()): Promise<CompanyReport | null> {
+  const requestedRun = await prisma.analysisRun.findUnique({
     where: { id: tickerOrRunId },
     include: { company: true },
   });
-  if (!run) {
-    const company = await prisma.company.findFirst({
+  const company =
+    requestedRun?.company ??
+    (await prisma.company.findFirst({
       where: { ticker: tickerOrRunId.toUpperCase() },
       orderBy: { createdAt: "desc" },
-    });
-    if (!company) return null;
-    run = await prisma.analysisRun.findFirst({
-      where: { companyId: company.id },
-      orderBy: { createdAt: "desc" },
-      include: { company: true },
-    });
+    }));
+  if (!company) return null;
+
+  const companyRuns = await prisma.analysisRun.findMany({
+    where: { companyId: company.id },
+    orderBy: { createdAt: "desc" },
+    include: { company: true },
+  });
+  if (!companyRuns.length) return null;
+
+  // Committed-item counts for every run of this company — one query, so picking
+  // the run to display (and describing the live one) costs nothing extra.
+  const committedByRun = new Map<string, number>();
+  const answeredByRun = new Map<string, number>();
+  const counts = await prisma.itemResult.groupBy({
+    by: ["runId", "flag"],
+    where: { runId: { in: companyRuns.map((r) => r.id) }, status: { in: ["DONE", "NEEDS_REVIEW"] } },
+    _count: { _all: true },
+  });
+  for (const c of counts) {
+    const n = c._count._all;
+    committedByRun.set(c.runId, (committedByRun.get(c.runId) ?? 0) + n);
+    if (c.flag === "GREEN" || c.flag === "RED" || c.flag === "NEUTRAL") {
+      answeredByRun.set(c.runId, (answeredByRun.get(c.runId) ?? 0) + n);
+    }
   }
-  if (!run) return null;
+
+  const latest = companyRuns[0];
+  const run =
+    // An explicitly requested runId is honoured as-is…
+    requestedRun ??
+    // …otherwise: the newest finished run, else the newest run that has any
+    // results at all, else the newest run (nothing to show either way).
+    companyRuns.find((r) => r.status === "DONE") ??
+    companyRuns.find((r) => (committedByRun.get(r.id) ?? 0) > 0) ??
+    latest;
+
+  const lastActivity = latest.lastProcessedAt ?? latest.createdAt;
+  const working =
+    latest.status === "PARTIAL" || (isInFlight(latest.status) && !isStalled(latest.status, lastActivity, now));
+  const live: LiveRun | null = working
+    ? {
+        runId: latest.id,
+        status: latest.status,
+        answered: answeredByRun.get(latest.id) ?? 0,
+        doneItems: committedByRun.get(latest.id) ?? 0,
+        total: latest.itemsTotal > 0 ? latest.itemsTotal : CHECKLIST_TOTAL,
+        updatedAt: lastActivity.toISOString(),
+      }
+    : null;
 
   const [items, sections, results, docs] = await Promise.all([
     prisma.checklistItem.findMany({ orderBy: [{ sectionCode: "asc" }, { orderIndex: "asc" }] }),
@@ -287,30 +373,65 @@ export async function loadReport(tickerOrRunId: string): Promise<CompanyReport |
     documents: docs.map((d) => ({ name: d.name, type: d.type, url: httpUrl(d.sourceUrl), pages: d.pages ?? null })),
     answered,
     total: allItems.length,
+    committed: committedByRun.get(run.id) ?? 0,
+    live,
   };
 }
 
 /**
- * One card per company (its latest run) for the landing/list page.
+ * One card per company for the landing/list page.
  *
- * Batched to 3 queries total (companies → latest runs → grouped flag counts)
- * instead of the old 1 + 2×N round-trips, which made the home page crawl over
- * the Accelerate connection once a handful of companies existed.
+ * Two rules keep the dashboard honest, both learned the hard way:
+ *
+ *  1. **A card shows the latest FINISHED run**, not blindly the latest run. Kicking
+ *     off a re-analysis therefore leaves the existing report on screen (and
+ *     openable) instead of replacing it with an empty one.
+ *  2. **A run nobody is working on is not shown at all.** A worker that dies
+ *     before it writes anything (a failed CI step, a cancelled runner) leaves its
+ *     run at QUEUED for good; without this it would sit on the dashboard
+ *     "running" forever and open as a blank report. `live` is populated only
+ *     while a run is genuinely progressing — see `isStalled`.
+ *
+ * Batched to 3 queries total (companies → runs → grouped flag counts) instead of
+ * 1 + 2×N round-trips, which made the home page crawl once a handful of
+ * companies existed.
  */
-export async function listCompanyCards(): Promise<CompanyCard[]> {
+export async function listCompanyCards(now: Date = new Date()): Promise<CompanyCard[]> {
   const companies = await prisma.company.findMany({ orderBy: { name: "asc" } });
   if (!companies.length) return [];
   const companyIds = companies.map((c) => c.id);
 
-  // Latest run per company — one query, newest first, keep the first per company.
+  // All runs, newest first — the first per company is the latest, and the first
+  // DONE one is the newest finished report.
   const runs = await prisma.analysisRun.findMany({
     where: { companyId: { in: companyIds } },
     orderBy: { createdAt: "desc" },
   });
-  const latestRun = new Map<string, (typeof runs)[number]>();
-  for (const r of runs) if (!latestRun.has(r.companyId)) latestRun.set(r.companyId, r);
+  type Run = (typeof runs)[number];
+  const latestRun = new Map<string, Run>();
+  const finishedRun = new Map<string, Run>();
+  for (const r of runs) {
+    if (!latestRun.has(r.companyId)) latestRun.set(r.companyId, r);
+    if (r.status === "DONE" && !finishedRun.has(r.companyId)) finishedRun.set(r.companyId, r);
+  }
 
-  const runIds = [...latestRun.values()].map((r) => r.id);
+  const activity = (r: Run) => r.lastProcessedAt ?? r.createdAt;
+  /** A worker is genuinely on this run (PARTIAL is paused-by-design, not dead). */
+  const isLive = (r: Run) => r.status === "PARTIAL" || (isInFlight(r.status) && !isStalled(r.status, activity(r), now));
+
+  const shown = companies
+    .map((c) => {
+      const latest = latestRun.get(c.id);
+      if (!latest) return null;
+      const finished = finishedRun.get(c.id);
+      const live = isLive(latest) ? latest : null;
+      // Neither a finished report nor a live run → an abandoned attempt. Hidden.
+      if (!finished && !live) return null;
+      return { company: c, run: finished ?? latest, live: live && live.id === finished?.id ? null : live };
+    })
+    .filter((x): x is { company: (typeof companies)[number]; run: Run; live: Run | null } => x !== null);
+
+  const runIds = [...new Set(shown.flatMap((s) => [s.run.id, s.live?.id]).filter((id): id is string => Boolean(id)))];
   // Committed flag tallies for all those runs — one groupBy instead of N findMany.
   const grouped = runIds.length
     ? await prisma.itemResult.groupBy({
@@ -329,13 +450,13 @@ export async function listCompanyCards(): Promise<CompanyCard[]> {
     else if (g.flag === NA) t.na += n;
     tally.set(g.runId, t);
   }
+  const counted = (runId: string) => tally.get(runId) ?? { green: 0, red: 0, neutral: 0, na: 0 };
 
   const cards: CompanyCard[] = [];
-  for (const c of companies) {
-    const run = latestRun.get(c.id);
-    if (!run) continue;
-    const t = tally.get(run.id) ?? { green: 0, red: 0, neutral: 0, na: 0 };
+  for (const { company: c, run, live } of shown) {
+    const t = counted(run.id);
     const summary = run.summaryJson as unknown as RunSummary | null;
+    const lt = live ? counted(live.id) : null;
     cards.push({
       ticker: c.ticker,
       company: c.name,
@@ -350,7 +471,18 @@ export async function listCompanyCards(): Promise<CompanyCard[]> {
       neutral: t.neutral,
       na: t.na,
       gatePass: summary?.nonNegotiable?.gatePass ?? null,
-      updatedAt: (run.lastProcessedAt ?? run.createdAt).toISOString(),
+      updatedAt: activity(run).toISOString(),
+      live:
+        live && lt
+          ? {
+              runId: live.id,
+              status: live.status,
+              answered: lt.green + lt.red + lt.neutral,
+              doneItems: lt.green + lt.red + lt.neutral + lt.na,
+              total: live.itemsTotal > 0 ? live.itemsTotal : CHECKLIST_TOTAL,
+              updatedAt: activity(live).toISOString(),
+            }
+          : null,
     });
   }
   return cards;

@@ -31,13 +31,15 @@ export interface RunDoc {
 }
 
 export interface StatusResponse {
-  phase: "queued" | "harvesting" | "processing" | "partial" | "done" | "error" | "none";
+  phase: "queued" | "harvesting" | "processing" | "partial" | "done" | "error" | "stalled" | "none";
   percent: number;
   stage: string;
   emoji?: string;
   ready: boolean;
   done: boolean;
   documents?: RunDoc[];
+  answered?: number;
+  total?: number;
 }
 
 function docTypeLabel(type: string): string {
@@ -253,6 +255,115 @@ function formatElapsed(ms: number): string {
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
+/**
+ * The progress body — elapsed timer, real progress bar, phase checklist and the
+ * documents gathered so far. Shared by the launcher's modal and the report
+ * page's live screen so a queued/running company looks the same wherever the
+ * analyst meets it.
+ */
+export function RunProgressPanel({
+  title,
+  startedAt,
+  progress,
+}: {
+  title: string;
+  startedAt: number;
+  progress: StatusResponse;
+}) {
+  const [now, setNow] = useState(startedAt);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const pct = Math.min(100, Math.max(0, Math.round(progress.percent)));
+  const failed = progress.phase === "error" || progress.phase === "stalled";
+  const complete = pct >= 100 && !failed;
+  // Active phase = the furthest phase our real % has reached.
+  const activeIdx = complete ? PHASES.length : PHASES.reduce((idx, p, i) => (pct >= p.at ? i : idx), 0);
+  const elapsed = formatElapsed(now - startedAt);
+
+  return (
+    <>
+      {/* header */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-[#6f7d97]">Governance analysis</p>
+          <h2 className="mt-1 truncate text-base font-semibold tracking-tight text-[#0a1422]">
+            {title}
+            <span className="ml-2 font-normal text-[#6f7d97]">· {failed ? "stopped" : "live"}</span>
+          </h2>
+        </div>
+        <span className="shrink-0 rounded-full bg-[#ecf6ee] px-2.5 py-1 text-[11px] font-semibold tabular-nums text-[#1a5d30]">{elapsed}</span>
+      </div>
+
+      {/* progress bar */}
+      <div className="mt-4">
+        <div
+          role="progressbar"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="h-2 w-full overflow-hidden rounded-full bg-[#eef2f8]"
+        >
+          <div
+            className={`h-full rounded-full transition-[width] duration-700 ease-out ${failed ? "bg-[#c43838]" : "bg-[#2f9c50]"}`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <div className="mt-2 flex items-center justify-between text-[11px] text-[#6f7d97]">
+          <span className="truncate pr-2">{progress.stage}</span>
+          <span className="tabular-nums">{pct}%</span>
+        </div>
+      </div>
+
+      {/* phase checklist */}
+      <ul className="mt-4 space-y-1.5">
+        {PHASES.map((phase, i) => {
+          const status = i < activeIdx ? "done" : i === activeIdx && !complete ? "active" : complete ? "done" : "pending";
+          return (
+            <li key={phase.label} className={`flex items-center gap-2.5 text-[13px] ${status === "pending" ? "text-[#6f7d97]" : "text-[#0a1422]"}`}>
+              <span
+                aria-hidden
+                className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${
+                  status === "done"
+                    ? "bg-[#2f9c50] text-white"
+                    : status === "active"
+                      ? "bg-[#ecf6ee] text-[#1a5d30] ring-2 ring-[#2f9c50]"
+                      : "bg-[#eef2f8] text-[#6f7d97]"
+                }`}
+              >
+                {status === "done" ? "✓" : status === "active" ? <span className="block h-2 w-2 animate-pulse rounded-full bg-[#237a3e]" /> : i + 1}
+              </span>
+              <span className="leading-snug">{phase.label}</span>
+            </li>
+          );
+        })}
+      </ul>
+
+      {/* Documents the analysis is running on — appears as they're gathered. */}
+      {progress.documents && progress.documents.length > 0 && (
+        <div className="mt-4">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#6f7d97]">
+            Documents · {progress.documents.length}
+          </p>
+          <ul className="mt-1.5 max-h-28 space-y-1 overflow-y-auto pr-1">
+            {progress.documents.map((d, i) => (
+              <li key={`${d.name}-${i}`} className="flex items-center gap-2 text-[12px] text-[#525f78]">
+                <span className="shrink-0 rounded bg-[#eef2f8] px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-[#6f7d97]">
+                  {docTypeLabel(d.type)}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{d.name}</span>
+                {d.pages != null && <span className="shrink-0 tabular-nums text-[#9aa6bd]">{d.pages}p</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
 function LoadingModal({
   ticker,
   dispatched,
@@ -268,18 +379,7 @@ function LoadingModal({
   progress: StatusResponse;
   onClose: () => void;
 }) {
-  const [now, setNow] = useState(startedAt);
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
-
-  const pct = Math.min(100, Math.max(0, Math.round(progress.percent)));
-  const failed = progress.phase === "error";
-  const complete = pct >= 100;
-  // Active phase = the furthest phase our real % has reached.
-  const activeIdx = complete ? PHASES.length : PHASES.reduce((idx, p, i) => (pct >= p.at ? i : idx), 0);
-  const elapsed = formatElapsed(now - startedAt);
+  const failed = progress.phase === "error" || progress.phase === "stalled";
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
@@ -292,81 +392,7 @@ function LoadingModal({
         className="relative max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-[0_20px_60px_rgba(15,23,42,0.18)] ring-1 ring-black/5 sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* header */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-[#6f7d97]">Governance analysis</p>
-            <h2 className="mt-1 truncate text-base font-semibold tracking-tight text-[#0a1422]">
-              {ticker}
-              <span className="ml-2 font-normal text-[#6f7d97]">· live</span>
-            </h2>
-          </div>
-          <span className="shrink-0 rounded-full bg-[#ecf6ee] px-2.5 py-1 text-[11px] font-semibold tabular-nums text-[#1a5d30]">{elapsed}</span>
-        </div>
-
-        {/* progress bar */}
-        <div className="mt-4">
-          <div
-            role="progressbar"
-            aria-valuenow={pct}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            className="h-2 w-full overflow-hidden rounded-full bg-[#eef2f8]"
-          >
-            <div
-              className={`h-full rounded-full transition-[width] duration-700 ease-out ${failed ? "bg-[#c43838]" : "bg-[#2f9c50]"}`}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <div className="mt-2 flex items-center justify-between text-[11px] text-[#6f7d97]">
-            <span className="truncate pr-2">{failed ? "Run failed" : progress.stage}</span>
-            <span className="tabular-nums">{pct}%</span>
-          </div>
-        </div>
-
-        {/* phase checklist */}
-        <ul className="mt-4 space-y-1.5">
-          {PHASES.map((phase, i) => {
-            const status = i < activeIdx ? "done" : i === activeIdx && !complete ? "active" : complete ? "done" : "pending";
-            return (
-              <li key={phase.label} className={`flex items-center gap-2.5 text-[13px] ${status === "pending" ? "text-[#6f7d97]" : "text-[#0a1422]"}`}>
-                <span
-                  aria-hidden
-                  className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${
-                    status === "done"
-                      ? "bg-[#2f9c50] text-white"
-                      : status === "active"
-                        ? "bg-[#ecf6ee] text-[#1a5d30] ring-2 ring-[#2f9c50]"
-                        : "bg-[#eef2f8] text-[#6f7d97]"
-                  }`}
-                >
-                  {status === "done" ? "✓" : status === "active" ? <span className="block h-2 w-2 animate-pulse rounded-full bg-[#237a3e]" /> : i + 1}
-                </span>
-                <span className="leading-snug">{phase.label}</span>
-              </li>
-            );
-          })}
-        </ul>
-
-        {/* Documents the analysis is running on — appears as they're gathered. */}
-        {progress.documents && progress.documents.length > 0 && (
-          <div className="mt-4">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#6f7d97]">
-              Documents · {progress.documents.length}
-            </p>
-            <ul className="mt-1.5 max-h-28 space-y-1 overflow-y-auto pr-1">
-              {progress.documents.map((d, i) => (
-                <li key={`${d.name}-${i}`} className="flex items-center gap-2 text-[12px] text-[#525f78]">
-                  <span className="shrink-0 rounded bg-[#eef2f8] px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-[#6f7d97]">
-                    {docTypeLabel(d.type)}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate">{d.name}</span>
-                  {d.pages != null && <span className="shrink-0 tabular-nums text-[#9aa6bd]">{d.pages}p</span>}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        <RunProgressPanel title={ticker} startedAt={startedAt} progress={progress} />
 
         {/* dispatch failure diagnostic (kept) */}
         {!dispatched && (

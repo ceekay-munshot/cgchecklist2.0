@@ -5,9 +5,6 @@ import { computeProgress, CHECKLIST_TOTAL } from "@/lib/analyze/progress";
 import SearchLauncher from "@/app/components/SearchLauncher";
 import AutoRefresh from "@/app/components/AutoRefresh";
 
-/** A run that a worker is actively moving through. */
-const IN_FLIGHT = new Set(["QUEUED", "HARVESTING", "HARVESTED", "PROCESSING"]);
-
 /** Coverage below which a finished report is worth marking as thin. */
 const THIN_COVERAGE = { listed: 85, unlisted: 20 };
 
@@ -18,13 +15,16 @@ export default async function Home() {
   let unlisted: CompanyCard[] = [];
   let dbError = false;
   try {
+    // `listCompanyCards` already decides what belongs here: each card shows the
+    // company's latest FINISHED run, and a run is reported as `live` only while a
+    // worker is genuinely on it. A company whose only run was abandoned (its CI
+    // job died before writing anything) is not returned at all — it used to sit
+    // here forever as a "running" card that opened an empty report.
     const all = await listCompanyCards();
-    // A company being (re-)analysed used to VANISH from this page — the filter
-    // demanded status DONE, so the moment you pressed Re-analyse the card
-    // disappeared with no indication the work was still happening. Show it
-    // instead, with its live phase. PARTIAL belongs here too: it is paused
-    // mid-run waiting on quota and the resume job will pick it up.
-    running = all.filter((c) => IN_FLIGHT.has(c.status) || c.status === "PARTIAL");
+    // A company being (re-)analysed does NOT vanish: it keeps its finished card
+    // below (with a live badge) and only appears here while it has no report yet.
+    // PARTIAL belongs here too — paused mid-run waiting on quota, resume job owns it.
+    running = all.filter((c) => c.status !== "DONE");
     const done = all.filter((c) => c.status === "DONE");
     // Finished reports are LISTED, not filtered out. A coverage bar used to hide
     // any company under ~85 answered items, which quietly deleted small-cap
@@ -35,6 +35,8 @@ export default async function Home() {
   } catch {
     dbError = true;
   }
+  // Poll only while something is actually moving.
+  const anyLive = [...running, ...listed, ...unlisted].some((c) => c.live);
 
   return (
     <div className="mx-auto max-w-6xl px-6 py-10">
@@ -62,10 +64,11 @@ export default async function Home() {
         </p>
       </section>
 
+      {anyLive && <AutoRefresh />}
+
       {/* In progress — a run the analyst just started is visible while it works */}
       {running.length > 0 && (
         <section className="mt-10">
-          <AutoRefresh />
           <div className="mb-3 flex items-end justify-between">
             <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-500">
               <span className="relative flex h-2 w-2">
@@ -155,8 +158,14 @@ function EmptyPanel({ emoji, title, body }: { emoji: string; title: string; body
  */
 function RunningTile({ c }: { c: CompanyCard }) {
   const slug = encodeURIComponent(c.ticker ?? c.runId);
-  const p = computeProgress(c.status, c.answered, CHECKLIST_TOTAL, c.answered);
-  const paused = c.status === "PARTIAL";
+  const live = c.live;
+  const p = computeProgress(
+    live?.status ?? c.status,
+    live?.doneItems ?? c.total,
+    live?.total ?? CHECKLIST_TOTAL,
+    live?.answered ?? c.answered,
+  );
+  const paused = (live?.status ?? c.status) === "PARTIAL";
   return (
     <Link
       href={`/report/${slug}`}
@@ -189,7 +198,7 @@ function RunningTile({ c }: { c: CompanyCard }) {
       <div className="flex items-center justify-between border-t border-indigo-100 pt-2 text-[10.5px] text-slate-400">
         <span>{p.percent}%</span>
         <span className="tabular-nums">
-          {c.answered}/{CHECKLIST_TOTAL} answered
+          {live?.answered ?? c.answered}/{live?.total ?? CHECKLIST_TOTAL} answered
         </span>
       </div>
     </Link>
@@ -216,7 +225,19 @@ function CompanyTile({ c }: { c: CompanyCard }) {
           </span>
           <h3 className="truncate text-sm font-semibold tracking-tight text-slate-800">{c.company}</h3>
         </div>
-        <GateBadge gatePass={c.gatePass} />
+        {/* A re-analysis is running: the finished report below stays readable
+            while it works, so the card is informative rather than replaced. */}
+        {c.live ? (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-indigo-600 ring-1 ring-indigo-200">
+            <span className="relative flex h-1.5 w-1.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-indigo-400 opacity-75" />
+              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-indigo-500" />
+            </span>
+            updating
+          </span>
+        ) : (
+          <GateBadge gatePass={c.gatePass} />
+        )}
       </div>
 
       {/* distribution bar */}

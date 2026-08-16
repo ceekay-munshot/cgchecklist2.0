@@ -1,5 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { isStale, daysSince, computeProgress, STALE_AFTER_DAYS, CHECKLIST_TOTAL } from "@/lib/analyze/progress";
+import {
+  isStale,
+  daysSince,
+  computeProgress,
+  isInFlight,
+  isStalled,
+  STALE_AFTER_DAYS,
+  STALLED_AFTER_MINUTES,
+  IN_FLIGHT_STATUSES,
+  CHECKLIST_TOTAL,
+} from "@/lib/analyze/progress";
 
 const NOW = new Date("2026-06-30T00:00:00Z");
 const daysAgo = (n: number) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000);
@@ -69,5 +79,60 @@ describe("computeProgress", () => {
     expect(computeProgress("PARTIAL", 0, 106).ready).toBe(false);
     expect(computeProgress("PARTIAL", 40, 106)).toMatchObject({ ready: true, done: true });
     expect(computeProgress("ERROR", 0, 106)).toMatchObject({ ready: false, done: true });
+  });
+});
+
+describe("isStalled — a run whose worker is gone", () => {
+  const minsAgo = (n: number) => new Date(NOW.getTime() - n * 60_000);
+
+  it("is not stalled while the worker's job could still be running", () => {
+    expect(isStalled("QUEUED", minsAgo(2), NOW)).toBe(false);
+    expect(isStalled("PROCESSING", minsAgo(STALLED_AFTER_MINUTES - 1), NOW)).toBe(false);
+  });
+
+  it("is stalled once no job can still be alive", () => {
+    // The MPS Limited case: the CI job failed at the DB-seed step, so the run it
+    // was dispatched for sat at QUEUED with nothing ever touching it again.
+    expect(isStalled("QUEUED", minsAgo(STALLED_AFTER_MINUTES + 1), NOW)).toBe(true);
+    expect(isStalled("HARVESTING", minsAgo(600), NOW)).toBe(true);
+  });
+
+  it("treats a missing/invalid activity stamp as stalled", () => {
+    expect(isStalled("QUEUED", null, NOW)).toBe(true);
+    expect(isStalled("PROCESSING", "not-a-date", NOW)).toBe(true);
+  });
+
+  it("never calls a terminal or deliberately-paused run stalled", () => {
+    // PARTIAL waits for tomorrow's free-tier quota by design; the resume job owns it.
+    expect(isStalled("PARTIAL", minsAgo(6000), NOW)).toBe(false);
+    expect(isStalled("DONE", minsAgo(6000), NOW)).toBe(false);
+    expect(isStalled("ERROR", minsAgo(6000), NOW)).toBe(false);
+  });
+
+  it("isInFlight covers exactly the statuses a worker moves", () => {
+    for (const s of IN_FLIGHT_STATUSES) expect(isInFlight(s)).toBe(true);
+    for (const s of ["DONE", "PARTIAL", "ERROR"]) expect(isInFlight(s)).toBe(false);
+  });
+});
+
+describe("computeProgress — stalled runs", () => {
+  it("reports a stalled run as terminal so the poller stops waiting", () => {
+    const p = computeProgress("QUEUED", 0, 106, 0, { stalled: true });
+    expect(p.phase).toBe("stalled");
+    expect(p.done).toBe(true);
+    expect(p.ready).toBe(false); // nothing committed → nothing to open
+    expect(p.stage).toMatch(/stopped/i);
+  });
+
+  it("a stalled run that did commit work is still viewable", () => {
+    const p = computeProgress("PROCESSING", 60, 106, 55, { stalled: true });
+    expect(p.phase).toBe("stalled");
+    expect(p.ready).toBe(true);
+    expect(p.done).toBe(true);
+  });
+
+  it("ignores the stalled hint for statuses no worker owns", () => {
+    expect(computeProgress("PARTIAL", 40, 106, 40, { stalled: true }).phase).toBe("partial");
+    expect(computeProgress("DONE", 106, 106, 106, { stalled: true }).phase).toBe("done");
   });
 });

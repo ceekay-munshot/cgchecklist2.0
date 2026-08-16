@@ -88,11 +88,22 @@ jobs:
 
       # Apply the D1 schema (idempotent CREATE TABLE IF NOT EXISTS) with wrangler,
       # then idempotently upsert the checklist — self-healing on a fresh/updated D1.
+      # Both are idempotent, so the whole block is retried: a single D1 HTTP
+      # timeout here used to fail the step and SKIP the harvest + analysis below,
+      # leaving the company unanalysed and its run stuck at QUEUED.
       - name: Prisma generate, apply D1 schema & seed
         run: |
           npx prisma generate
-          npx --yes wrangler@latest d1 execute cg-checklist20 --remote --file=./migrations/0001_init.sql --yes
-          npm run db:seed
+          for attempt in 1 2 3; do
+            if npx --yes wrangler@latest d1 execute cg-checklist20 --remote --file=./migrations/0001_init.sql --yes \
+               && npm run db:seed; then
+              exit 0
+            fi
+            echo "::warning::D1 schema/seed attempt ${attempt} failed — retrying in $((attempt * 15))s"
+            sleep $((attempt * 15))
+          done
+          echo "::error::D1 schema/seed failed after 3 attempts — Cloudflare D1 is unreachable or the token is invalid."
+          exit 1
 
       # Inputs via env (not interpolated) to avoid shell injection.
       - name: Harvest ${{ inputs.ticker }}
@@ -127,6 +138,17 @@ jobs:
         env:
           TICKER: ${{ inputs.ticker }}
         run: npm run qa-review -- "$TICKER"
+
+      # The job died somewhere above (a failed step, a cancelled runner). Put the
+      # run into an honest terminal state — PARTIAL when there is real work banked
+      # (the hourly resume job finishes it), ERROR when there is nothing — so the
+      # dashboard never shows a run that is "running" with no worker behind it.
+      - name: Close out the run (job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          TICKER: ${{ inputs.ticker }}
+        run: npm run mark-run-failed -- "$TICKER"
 
       - name: Upload analysis report
         if: always()
