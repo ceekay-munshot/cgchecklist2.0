@@ -143,8 +143,13 @@ jobs:
       # run into an honest terminal state — PARTIAL when there is real work banked
       # (the hourly resume job finishes it), ERROR when there is nothing — so the
       # dashboard never shows a run that is "running" with no worker behind it.
-      - name: Close out the run (job failed)
-        if: failure()
+      # `cancelled()` matters as much as `failure()`: a cancel (someone hits the
+      # button, or the runner is reclaimed) is the ONE way the job dies without
+      # `failure()` ever becoming true — which is exactly how the INDIAMART re-run
+      # ended, killed mid-backfill with this step skipped. mark-run-failed leaves
+      # already-terminal runs alone, so it is a no-op when qa-review got there first.
+      - name: Close out the run (job failed or cancelled)
+        if: failure() || cancelled()
         continue-on-error: true
         env:
           TICKER: ${{ inputs.ticker }}
