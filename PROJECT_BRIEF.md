@@ -541,6 +541,34 @@ clicking it opened a report of ~100 blank rows. Three fixes:
   broke the seed, now covered for every analysis/backfill write. The Worker's
   in-datacentre D1 binding is left untouched.
 
+**Done (Phase 10 — read the harvest once; never look hung):** an INDIAMART
+re-run (`analyze-company`, 21 Aug) was **cancelled** mid-pipeline. Nothing had
+failed — the job had used 50 of its 90 minutes — but the MUNS step had printed
+nothing for ~14 minutes after its last `[26/26] ✓`, which is indistinguishable
+from a hang. Two causes, both fixed:
+- **The harvest is read ONCE per run.** `getEvidence` re-read the run's
+  `SourceDoc` rows for EVERY item, and those are the heavy rows — a document
+  carries the whole annual report in `extractedText`, the Screener page carries
+  the full Tier-1 `structuredData`. A 106-item pass therefore dragged the same
+  tens of megabytes across the **D1 HTTP API** ~100 times, and twice it timed the
+  API out (`Request timed out: POST …/d1/…/raw` at `evidence.ts` →
+  `sourceDoc.findMany`), each blowing the `lib/db.ts` retry budget and ~5 minutes.
+  `loadRunDocs` / `loadScreenerPage` now memoise those reads per run (same
+  pattern as the existing scale / unlisted / no-promoter caches) and the docType
+  filter moved **in-memory**, so the predicate is unchanged. A failed read is
+  **evicted**, never cached — one blip must not hand every remaining item the
+  same rejection.
+- **The MUNS classification pass is visible and concurrent.** It costs two LLM
+  calls per item (`analyzeItem` + `assignFlag`), ran strictly serially, and
+  logged only on error — hence the dead air. It now runs at `ANALYZE_CONCURRENCY`
+  (the orchestrator's knob and default, so free-tier per-minute limits still
+  hold) and prints `[n/N] <item> → FLAG` per item.
+- **A cancel leaves an honest run.** `analyze-company`'s close-out step was
+  `if: failure()`, and a cancel is the one way a job dies without `failure()`
+  ever becoming true — so it was skipped. Now `if: failure() || cancelled()`;
+  `mark-run-failed` already leaves terminal runs alone, so it is a no-op when
+  `qa-review` finalised first.
+
 **Later phases:** `lib/export` (xlsx/pdf/pptx); a **daily schedule** for
 `analyze-run` (drain the queue under quota). (`lib/ingest` is now largely
 covered by `lib/harvest`.)

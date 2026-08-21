@@ -1,3 +1,4 @@
+import pLimit from "p-limit";
 import { prisma } from "@/lib/db";
 import { analyzeItem } from "@/lib/engine/analyzeItem";
 import { buildVerdict } from "@/lib/engine/evaluateItem";
@@ -29,6 +30,12 @@ import {
 
 const CONFIDENCE_SCORE = { high: 0.9, medium: 0.6, low: 0.3 } as const;
 const COMMITTED = new Set(["DONE", "NEEDS_REVIEW"]);
+/**
+ * Concurrency for the classification pass. Same knob (and same default) as the
+ * main orchestrator, so backfill classification stays under the free-tier
+ * per-minute limits exactly like the base analysis does.
+ */
+const CLASSIFY_CONCURRENCY = Number(process.env.ANALYZE_CONCURRENCY) || 2;
 
 /**
  * Sharper research directives for promoter/management-INTEGRITY items. Left to the
@@ -180,50 +187,72 @@ export async function munsBackfill(
   const [scale, noPromoter] = await Promise.all([loadCompanyScale(runId), loadNoPromoter(runId)]);
   const outcome: BackfillOutcome = { targets: targets.length, fetched: 0, filled: 0, byFlag: {} };
 
-  for (const it of targets) {
+  // Classify every fetched answer. This phase costs TWO LLM calls per item
+  // (analyzeItem + assignFlag) and used to run strictly one item at a time while
+  // printing NOTHING — on the INDIAMART re-run that was ~14 minutes of dead air
+  // after the last "[26/26] ✓", which is indistinguishable from a hung step and
+  // got the job cancelled with the work half-applied. So: same concurrency the
+  // orchestrator uses, and a line per item so the step is visibly alive.
+  const classifiable = targets.filter((it) => {
     const a = answers.get(it.id);
-    if (!a || !a.ok || !a.answer || a.answer.startsWith("[Error]")) continue;
-    outcome.fetched++;
-    try {
-      const engineItem = fromPrismaItem(it);
-      const evidence: Evidence = {
-        status: "found",
-        from: "web", // MUNS is web-search-backed research → existing web guards apply (a RED is softened to NEUTRAL)
-        kind: kindOf(engineItem),
-        passages: [{ text: a.answer, citation: { docName: "MUNS research" } }],
-        citation: { docName: "MUNS research" },
-      };
-      const analysis = await analyzeItem(engineItem, evidence);
-      const flagRes = await assignFlag(engineItem, analysis, { scale, web: true, noPromoter });
+    return !!a && a.ok && !!a.answer && !a.answer.startsWith("[Error]");
+  });
+  outcome.fetched = classifiable.length;
+  log(`Classifying ${classifiable.length} MUNS answer(s) …`);
 
-      // Only WRITE when we produced a real verdict — never overwrite a blank with a blank.
-      if (flagRes.flag === "NOT_AVAILABLE") continue;
+  let classified = 0;
+  const limit = pLimit(CLASSIFY_CONCURRENCY);
+  await Promise.all(
+    classifiable.map((it) =>
+      limit(async () => {
+        const a = answers.get(it.id)!;
+        const step = () => `[${++classified}/${classifiable.length}] ${it.id}`;
+        try {
+          const engineItem = fromPrismaItem(it);
+          const evidence: Evidence = {
+            status: "found",
+            from: "web", // MUNS is web-search-backed research → existing web guards apply (a RED is softened to NEUTRAL)
+            kind: kindOf(engineItem),
+            passages: [{ text: a.answer, citation: { docName: "MUNS research" } }],
+            citation: { docName: "MUNS research" },
+          };
+          const analysis = await analyzeItem(engineItem, evidence);
+          const flagRes = await assignFlag(engineItem, analysis, { scale, web: true, noPromoter });
 
-      const verdict = buildVerdict(engineItem, analysis, flagRes);
-      const evidenceQuote = analysis.table ? serializeTable(analysis.table) : (analysis.evidenceQuote ?? null);
-      const providers = ["muns", analysis.providerUsed].filter(Boolean).join("+");
-      // Persist the MUNS citation so the report shows a source per line item (the
-      // client's ask). The analyzer's own citation (if it kept one) wins; else the
-      // first harvested MUNS source URL.
-      const sourceUrl = analysis.citation?.sourceUrl ?? a.sources?.[0] ?? null;
-      await persist(runId, it.id, {
-        status: flagRes.needsReview ? "NEEDS_REVIEW" : "DONE",
-        flag: flagRes.flag,
-        verdict,
-        value: (analysis.value ?? "").slice(0, 200),
-        evidenceQuote,
-        sourceUrl,
-        confidence: CONFIDENCE_SCORE[analysis.confidence],
-        isNonNegotiable: it.isNonNegotiable,
-        gatePass: flagRes.gatePass ?? null,
-        providerUsed: providers || "muns",
-      });
-      outcome.filled++;
-      outcome.byFlag[flagRes.flag] = (outcome.byFlag[flagRes.flag] ?? 0) + 1;
-    } catch (e) {
-      log(`  ${it.id} classify error: ${(e as Error).message}`);
-    }
-  }
+          // Only WRITE when we produced a real verdict — never overwrite a blank with a blank.
+          if (flagRes.flag === "NOT_AVAILABLE") {
+            log(`  ${step()} — still NA (left blank)`);
+            return;
+          }
+
+          const verdict = buildVerdict(engineItem, analysis, flagRes);
+          const evidenceQuote = analysis.table ? serializeTable(analysis.table) : (analysis.evidenceQuote ?? null);
+          const providers = ["muns", analysis.providerUsed].filter(Boolean).join("+");
+          // Persist the MUNS citation so the report shows a source per line item (the
+          // client's ask). The analyzer's own citation (if it kept one) wins; else the
+          // first harvested MUNS source URL.
+          const sourceUrl = analysis.citation?.sourceUrl ?? a.sources?.[0] ?? null;
+          await persist(runId, it.id, {
+            status: flagRes.needsReview ? "NEEDS_REVIEW" : "DONE",
+            flag: flagRes.flag,
+            verdict,
+            value: (analysis.value ?? "").slice(0, 200),
+            evidenceQuote,
+            sourceUrl,
+            confidence: CONFIDENCE_SCORE[analysis.confidence],
+            isNonNegotiable: it.isNonNegotiable,
+            gatePass: flagRes.gatePass ?? null,
+            providerUsed: providers || "muns",
+          });
+          outcome.filled++;
+          outcome.byFlag[flagRes.flag] = (outcome.byFlag[flagRes.flag] ?? 0) + 1;
+          log(`  ${step()} → ${flagRes.flag}`);
+        } catch (e) {
+          log(`  ${step()} classify error: ${(e as Error).message}`);
+        }
+      }),
+    ),
+  );
 
   // Persist freshly-fetched answers so the NEXT run for this company reuses them
   // (stable repeat runs). Best-effort: never blocks or fails the backfill.

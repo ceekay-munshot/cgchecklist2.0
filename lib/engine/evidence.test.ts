@@ -24,6 +24,7 @@ import {
   webHitRelevant,
   researchQueriesFor,
   loadSubjectPeople,
+  resetRunDocsCache,
   resetSubjectPeopleCache,
   resetUnlistedCache,
 } from "./evidence";
@@ -258,6 +259,7 @@ describe("recency of the evidence itself", () => {
 describe("document recency — the newest filing answers the item", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetRunDocsCache();
     resetSubjectPeopleCache();
     resetUnlistedCache();
     vi.mocked(prisma.analysisRun.findUnique).mockResolvedValue({
@@ -312,9 +314,85 @@ describe("document recency — the newest filing answers the item", () => {
   });
 });
 
+describe("harvested source is read ONCE per run", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetRunDocsCache();
+    resetSubjectPeopleCache();
+    resetUnlistedCache();
+    vi.mocked(prisma.analysisRun.findUnique).mockResolvedValue({
+      company: { name: "IndiaMART InterMesh", ticker: "INDIAMART" },
+    } as unknown as Awaited<ReturnType<typeof prisma.analysisRun.findUnique>>);
+  });
+
+  const report = sd({
+    id: "ar2026",
+    type: "ANNUAL_REPORT",
+    name: "Financial Year 2026",
+    sourceUrl: "https://example.com/ar2026.pdf",
+    createdAt: new Date("2026-01-01"),
+    extractedText:
+      "===== PAGE 5 =====\nComposition of the board: 4 directors, 4 independent director.\n" +
+      "===== PAGE 7 =====\nStatutory Auditors: B S R & Co. LLP were re-appointed as statutory auditors.",
+  });
+
+  it("does not re-read every document for every item (the D1 timeout)", async () => {
+    // A document row carries the WHOLE annual report in extractedText. Re-reading
+    // it per item dragged tens of megabytes over the D1 HTTP API ~100 times a run
+    // and timed the API out mid-run. One read per run, filtered in memory.
+    vi.mocked(prisma.sourceDoc.findMany).mockResolvedValue([report]);
+
+    await getEvidence(item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" }), "runCache");
+    await getEvidence(item({ id: "A4-01", sectionCode: "A4", outputFormat: "Yes/No" }), "runCache");
+    await getEvidence(item({ id: "A4-05", sectionCode: "A4", outputFormat: "Yes/No" }), "runCache");
+
+    expect(prisma.sourceDoc.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the cache per RUN — a second company re-reads its own documents", async () => {
+    vi.mocked(prisma.sourceDoc.findMany).mockResolvedValue([report]);
+    await getEvidence(item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" }), "runA");
+    await getEvidence(item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" }), "runB");
+    expect(prisma.sourceDoc.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-reads after a transient failure instead of caching the rejection", async () => {
+    // A D1 blip must not poison the REST of the run. Caching the promise itself
+    // would hand every remaining item the same rejection without ever retrying —
+    // one timeout would take the whole pass down. The failed read is evicted, so
+    // the next item reads again.
+    vi.mocked(prisma.sourceDoc.findMany)
+      .mockRejectedValueOnce(new Error("Request timed out"))
+      .mockResolvedValue([report]);
+    const board = item({ id: "A1-01", sectionCode: "A1", outputFormat: "% independent" });
+
+    await expect(getEvidence(board, "runFlaky")).rejects.toThrow(/timed out/);
+
+    const second = await getEvidence(board, "runFlaky");
+    expect(second.status).toBe("found"); // the next item recovers
+    expect(prisma.sourceDoc.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads the Tier-1 Screener page once for all the numerics it answers", async () => {
+    vi.mocked(prisma.sourceDoc.findFirst).mockResolvedValue(
+      sd({
+        id: "sp1",
+        type: "SCREENER_PAGE",
+        name: "Screener",
+        sourceUrl: "https://www.screener.in/company/INDIAMART/",
+        structuredData: { ratios: [{ label: "Debt to equity", value: "0.01" }] },
+      }),
+    );
+    await getEvidence(item({ id: "A14-01", sectionCode: "A14", outputFormat: "D/E ratio" }), "runTier1");
+    await getEvidence(item({ id: "A3-02", sectionCode: "A3", outputFormat: "%" }), "runTier1");
+    expect(prisma.sourceDoc.findFirst).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("loadSubjectPeople — extract promoter/director names for person-search", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetRunDocsCache();
     resetSubjectPeopleCache();
   });
   it("pulls individual names from the board/promoter section and strips honorifics", async () => {
@@ -352,6 +430,7 @@ describe("getEvidence", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(callJSON).mockReset(); // no leaked name-extraction result
+    resetRunDocsCache();
     resetSubjectPeopleCache();
   });
 

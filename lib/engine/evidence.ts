@@ -876,6 +876,60 @@ export function isUnlistedRun(runId: string): Promise<boolean> {
   return p;
 }
 
+// The run's HARVESTED SOURCE, read ONCE per run.
+//
+// Every item used to re-read these rows for itself, and the rows are the heavy
+// ones: a document carries the whole annual report in `extractedText` (megabytes)
+// and the Screener page carries the full Tier-1 `structuredData` blob. A 106-item
+// pass therefore dragged the same tens of megabytes across the Cloudflare D1 HTTP
+// API a hundred times over. That is what produced the mid-run
+// "Request timed out: POST …/d1/…/raw" failures in the INDIAMART re-run — two
+// `sourceDoc.findMany` calls blew the whole retry budget and cost ~5 minutes each.
+// Neither the document set nor the Tier-1 page changes while a run is analysed
+// (a re-harvest starts a new process), so read each once and filter in memory.
+const runDocsCache = new Map<string, Promise<SourceDoc[]>>();
+const screenerPageCache = new Map<string, Promise<SourceDoc | null>>();
+
+/** Reset the per-run harvested-source caches (tests). */
+export function resetRunDocsCache(): void {
+  runDocsCache.clear();
+  screenerPageCache.clear();
+}
+
+/** Memoise a per-run read, evicting the entry if it fails so a blip isn't sticky. */
+function memoRun<T>(cache: Map<string, Promise<T>>, runId: string, read: () => Promise<T>): Promise<T> {
+  const cached = cache.get(runId);
+  if (cached) return cached;
+  const p = read().catch((e) => {
+    // A transient D1 failure must not poison the rest of the run with a rejected
+    // promise — drop it so the next item retries the read.
+    cache.delete(runId);
+    throw e;
+  });
+  cache.set(runId, p);
+  return p;
+}
+
+/** Every OK, text-bearing SourceDoc for a run (all types) — one read per run. */
+function loadRunDocs(runId: string): Promise<SourceDoc[]> {
+  return memoRun(runDocsCache, runId, () =>
+    prisma.sourceDoc.findMany({
+      where: { runId, fetchStatus: "OK", extractedText: { not: null } },
+      orderBy: { createdAt: "asc" }, // harvester stores most-recent first
+    }),
+  );
+}
+
+/** The run's Tier-1 Screener page (with `structuredData`) — one read per run. */
+function loadScreenerPage(runId: string): Promise<SourceDoc | null> {
+  return memoRun(screenerPageCache, runId, async () =>
+    (await prisma.sourceDoc.findFirst({
+      where: { runId, type: "SCREENER_PAGE", fetchStatus: "OK" },
+      orderBy: { updatedAt: "desc" },
+    })) ?? null,
+  );
+}
+
 // Promoter / director NAMES for this run — so the researcher can google the actual
 // PERSON (how you find a promoter's OTHER-company history that never names this
 // company). Extracted once from the harvested board/promoter section, memoised.
@@ -912,10 +966,7 @@ function cleanNames(raw: string[]): string[] {
 /** Promoter/director names from the harvested annual-report board/promoter section. */
 async function boardNamesFromFilings(runId: string, companyName: string): Promise<string[]> {
   try {
-    const docs = await prisma.sourceDoc.findMany({
-      where: { runId, fetchStatus: "OK", extractedText: { not: null }, type: { not: "SCREENER_PAGE" } },
-      orderBy: { createdAt: "asc" },
-    });
+    const docs = (await loadRunDocs(runId)).filter((d) => d.type !== "SCREENER_PAGE");
     if (!docs.length) return [];
     // Newest filing first: the board named in last year's report may already
     // have changed, and it is the CURRENT directors we have to vet.
@@ -1025,10 +1076,7 @@ export function loadNoPromoter(runId: string): Promise<boolean> {
   if (cached) return cached;
   const p = (async () => {
     try {
-      const page = await prisma.sourceDoc.findFirst({
-        where: { runId, type: "SCREENER_PAGE", fetchStatus: "OK" },
-        orderBy: { updatedAt: "desc" },
-      });
+      const page = await loadScreenerPage(runId);
       if (!page?.structuredData) return false;
       const data = page.structuredData as unknown as ScreenerStructuredData;
       const series = getShareholdingSeries(data, "promoters");
@@ -1046,10 +1094,7 @@ export function loadCompanyScale(runId: string): Promise<CompanyScale | null> {
   const cached = scaleCache.get(runId);
   if (cached) return cached;
   const p = (async () => {
-    const page = await prisma.sourceDoc.findFirst({
-      where: { runId, type: "SCREENER_PAGE", fetchStatus: "OK" },
-      orderBy: { updatedAt: "desc" },
-    });
+    const page = await loadScreenerPage(runId);
     if (!page?.structuredData) return null;
     return companyScaleFrom(page.structuredData as unknown as ScreenerStructuredData);
   })();
@@ -1074,10 +1119,7 @@ async function getScreenerEvidence(
   strategy: EvidenceStrategy,
   kind: ItemKind,
 ): Promise<Evidence> {
-  const page = await prisma.sourceDoc.findFirst({
-    where: { runId, type: "SCREENER_PAGE", fetchStatus: "OK" },
-    orderBy: { updatedAt: "desc" },
-  });
+  const page = await loadScreenerPage(runId);
   if (!page?.structuredData) {
     return { status: "not_available", from: "screener", kind, note: "no SCREENER_PAGE structuredData" };
   }
@@ -1243,15 +1285,12 @@ async function getDocumentEvidence(
   // strategy's docType filter hide a relevant upload — search every uploaded doc so
   // items get fed the FADD/FS content instead of falling to a false NA.
   const unlisted = await isUnlistedRun(runId);
-  const docs = await prisma.sourceDoc.findMany({
-    where: {
-      runId,
-      fetchStatus: "OK",
-      extractedText: { not: null },
-      ...(unlisted ? { type: { not: "SCREENER_PAGE" } } : { type: { in: strategy.docTypes ?? [] } }),
-    },
-    orderBy: { createdAt: "asc" }, // harvester stores most-recent first
-  });
+  // Read once per run (loadRunDocs), then narrow by type HERE — the same predicate
+  // the query used to carry, minus a multi-megabyte round trip per item.
+  const wanted = new Set<string>(strategy.docTypes ?? []);
+  const docs = (await loadRunDocs(runId)).filter((d) =>
+    unlisted ? d.type !== "SCREENER_PAGE" : wanted.has(d.type),
+  );
   if (!docs.length) {
     return { status: "not_available", from: "document", kind, note: "no documents with extracted text" };
   }
