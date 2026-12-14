@@ -8,7 +8,7 @@ import type {
   SearchResult,
 } from "./types";
 
-const FIRECRAWL_BASE = "https://api.firecrawl.dev/v1";
+const FIRECRAWL_BASE = "https://api.firecrawl.dev/v2";
 const TIMEOUT_MS = 30_000;
 const PING_TIMEOUT_MS = 12_000;
 
@@ -30,7 +30,8 @@ async function fetchUrl(url: string): Promise<FetchResult> {
     const res = await fetch(`${FIRECRAWL_BASE}/scrape`, {
       method: "POST",
       headers: authHeaders(key),
-      body: JSON.stringify({ url, formats: ["markdown"] }),
+      // maxAge: 0 = always fetch fresh (v1's default; v2 defaults to a 2-day cache).
+      body: JSON.stringify({ url, formats: ["markdown"], maxAge: 0 }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) {
